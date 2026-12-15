@@ -1,8 +1,8 @@
 diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
-index ef496f3..2c01d60 100644
+index 7924158..e56700f 100644
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
-@@ -28,6 +28,18 @@ from typing import Any
+@@ -48,6 +48,18 @@ def _bool_env(name: str, default: bool) -> bool:
  # begin-env-vars-definition
  
  
@@ -21,7 +21,7 @@ index ef496f3..2c01d60 100644
  env_variables: dict[str, Callable[[], Any]] = {
      # max compile thread number for package building. Usually, it is set to
      # the number of CPU cores. If not set, the default value is None, which
-@@ -72,6 +84,45 @@ env_variables: dict[str, Callable[[], Any]] = {
+@@ -90,6 +102,41 @@ env_variables: dict[str, Callable[[], Any]] = {
      # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
      # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
      "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
@@ -50,10 +50,6 @@ index ef496f3..2c01d60 100644
 +    # 0-dim tensors so aclnn does not cast topk_ids to int64 first. Not
 +    # sensitive.
 +    "VLLM_ASCEND_V41_MOE_MASK_RANGE": lambda: _v41_binary_env("VLLM_ASCEND_V41_MOE_MASK_RANGE"),
-+    # Collapse the degenerate single-group `wo_a` transpose-batchmatmul into a
-+    # plain 2D matmul. Numerically identical when n_local_groups == 1. Not
-+    # sensitive.
-+    "VLLM_ASCEND_V41_O_PROJ_2D": lambda: _v41_binary_env("VLLM_ASCEND_V41_O_PROJ_2D"),
 +    # Run the unfiltered position TopK (mode 3) on every indexer layer instead of
 +    # the two-level candidate mechanism. The reference repo verified an
 +    # identical TopK on `npu_quant_lightning_indexer_v2`; this tree calls v3, so

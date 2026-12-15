@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# start-server.sh —— 起 DeepSeek-V4.1-Flash（基座见 base.conf，本分支 = v0.30.0）
+# start-server.sh —— 起 DeepSeek-V4.1-Flash（基座见 base.conf，本分支 = v0.34.0rc1）
 #
 # 单机 8 卡（Ascend 910B3 / A2）已验证配置。参数取自一次真实在跑的服务
 # （docker inspect 逐项核对），不是从文档抄的。
@@ -87,19 +87,13 @@ source "$HERE/kv_offload.sh"
 # 缺 6N 时 ACL graph 补位会把 draft 打回 eager，实测每输出时延 +26%）。
 CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES:-1,2,4,8,16,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192}"
 
-# 6 个开关，**全部是"静默失效"型**：不传服务照常起，只是白丢收益，日志不报错。
-#
-# 为什么是 6 个而不是 V1 分支的 12 个：另外 6 个 VLLM_ASCEND_DSPARK_* 只在
-# spec_decode/dspark_proposer.py 与 llm_base_proposer.py 里被读，而这两个文件
-# 属于 V1 的 proposer 路径。V2 走 worker/v2/spec_decode/dspark/speculator.py
-# （继承上游 DSparkSpeculator + DFlashAclGraphManager），根本不 import 它们。
-# V1 里那 6 个开关换来的「draft 进 ACLGraph」，在 V2 由 query_cudagraph_manager
-# 原生提供。传了不报错也不生效，所以本分支既不定义也不传。
+# 5 个开关，**全部是"静默失效"型**：不传服务照常起，只是白丢收益，日志不报错。
+# v0.34 起 MRV1 已移除，V1 专属的 6 个 VLLM_ASCEND_DSPARK_* 不再存在；0003 退役
+# 后 VLLM_ASCEND_V41_O_PROJ_2D 也已由上游 8a26fe80a 内置，因此本分支只保留 5 个。
 PASSTHRU_ENVS_STR="${PASSTHRU_ENVS_STR:-\
 -e VLLM_ASCEND_V41_TRITON_SLOT_MAPPING=1 \
 -e VLLM_ASCEND_ROPE_INDEX_SELECT=1 \
 -e VLLM_ASCEND_V41_MOE_MASK_RANGE=1 \
--e VLLM_ASCEND_V41_O_PROJ_2D=1 \
 -e VLLM_ASCEND_V41_QLI_NO_CANDIDATE=1 \
 -e VLLM_ASCEND_V41_ENGRAM_WKV_TP=1 \
 -e HCCL_OP_EXPANSION_MODE=AIV}"
@@ -361,7 +355,7 @@ done
 # 把它写成必需项会让新基座在建树阶段就误报"缺构建产物"。
 [ -f "$SRC_DIR/vllm/vllm/vllm-rs" ] || {
   echo "FATAL: 缺构建产物 $SRC_DIR/vllm/vllm/vllm-rs（应从镜像里取出，见 README §3）" >&2; exit 1; }
-# 12 个 gate 必须都在**将要挂载那棵树**的 envs.py 里有定义，否则 vLLM 只打一行
+# PASSTHRU 里的每个 gate 必须都在**将要挂载那棵树**的 envs.py 里有定义，否则 vLLM 只打一行
 # "Unknown vLLM environment variable"，服务照常起、收益全丢。这里前置拦。
 missing=""
 for g in $(printf '%s\n' "$PASSTHRU_ENVS_STR" | grep -oE 'VLLM_ASCEND_[A-Z0-9_]+=1' | sed 's/=1$//'); do
@@ -433,7 +427,6 @@ RUN_ARGS=(
   -e ASCEND_RT_VISIBLE_DEVICES="${DEVICES_SPEC:-0,1,2,3,4,5,6,7}"
   -e PYTHONPYCACHEPREFIX=/workspace/run/pycache
   -e TRITON_ASCEND_ARCH="${TRITON_ARCH:-Ascend910B1}"
-  -e VLLM_USE_V2_MODEL_RUNNER=1
   -e VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-3600}"
   -e TASK_QUEUE_ENABLE=1
   -e OMP_NUM_THREADS="${OMP_NUM_THREADS:-10}"
@@ -545,14 +538,21 @@ if [ "${WAIT:-0}" = "1" ]; then
   n_v2=$(grep -c 'npu model runner v2 is in developing' "$LOG" || true)
   n_v1mark=$(grep -c 'runtime_mode=FULL\|\[dspark-graph-capture\]' "$LOG" || true)
   n_tgt=$(tr '\r' '\n' < "$LOG" | grep -oE 'Capturing CUDA graphs \(FULL\): +[0-9]+%[^|]*\| *[0-9]+/[0-9]+' | grep -oE '[0-9]+/[0-9]+$' | cut -d/ -f1 | sort -un | paste -sd, -)
-  echo "[start] 校验：V2 worker 标记 ${n_v2}/${TP}，目标图 ${n_tgt:-<未找到>}"
-  echo "[start]       V1-only 标记应为 0：${n_v1mark}"
-  grep -oE 'NPU KV cache size: [0-9,]+ tokens' "$LOG" | tail -1 || true
-  [ "$n_v2" -ge 1 ] || {
-    echo "[start] FATAL: 日志里没有 V2 worker 标记，实际走的可能还是 V1" >&2
-    echo "[start]   查：docker exec $NAME env | grep V2_MODEL_RUNNER" >&2; exit 4; }
-  [ "$n_v2" -ge "$TP" ] || echo "[start] 警告：V2 标记只有 ${n_v2} 条，期望 ${TP}" >&2
-  [ "$n_v1mark" -eq 0 ] || echo "[start] 警告：出现 ${n_v1mark} 条 V1 专属日志行" >&2
+  if [ "${BASE_MRV1_SUPPORTED:-1}" = "1" ]; then
+    echo "[start] 校验：V2 worker 标记 ${n_v2}/${TP}，目标图 ${n_tgt:-<未找到>}"
+    echo "[start]       V1-only 标记应为 0：${n_v1mark}"
+    grep -oE 'NPU KV cache size: [0-9,]+ tokens' "$LOG" | tail -1 || true
+    [ "$n_v2" -ge 1 ] || {
+      echo "[start] FATAL: 日志里没有 V2 worker 标记，实际走的可能还是 V1" >&2
+      echo "[start]   查：docker exec $NAME env | grep V2_MODEL_RUNNER" >&2; exit 4; }
+    [ "$n_v2" -ge "$TP" ] || echo "[start] 警告：V2 标记只有 ${n_v2} 条，期望 ${TP}" >&2
+    [ "$n_v1mark" -eq 0 ] || echo "[start] 警告：出现 ${n_v1mark} 条 V1 专属日志行" >&2
+  else
+    # v0.34 起 MRV1 已移除，V2 是唯一 worker；上游也不再打印旧 V2 worker 标记。
+    echo "[start] 校验：本基座 MRV1 已移除（V2 为唯一 runner）；目标图 ${n_tgt:-<未找到>}"
+    grep -oE 'NPU KV cache size: [0-9,]+ tokens' "$LOG" | tail -1 || true
+    [ "$n_v1mark" -eq 0 ] || echo "[start] 警告：出现 ${n_v1mark} 条 V1-only 日志行" >&2
+  fi
 
   # KV 池也是"静默失效"型：connector 名字打出来了但池没连上，服务照样起、
   # 只是每次都没命中，收益全丢。三条都要过才是真生效。

@@ -1,59 +1,49 @@
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index 2f7c9c6..babe534 100644
+index 310cd46..2356fe7 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
-@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import (
+@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
  )
- from vllm.v1.kv_cache_interface import CircularBufferSpec
+ from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
  
 +from vllm_ascend import envs
  from vllm_ascend.ascend_config import get_ascend_config
- from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices, dsv4_dsa_overlap_stream
- from vllm_ascend.core.kv_cache_interface import (
-@@ -657,7 +658,7 @@ class AscendDSAV41Impl:
+ from vllm_ascend.attention.dsa_v1 import (
+     AscendDSABackend,
+@@ -719,7 +720,7 @@ class AscendDSAV41Impl:
              shared.topk_indices[: selected.shape[0]].fill_(-1)
          elif not getattr(attn, "uses_a5_packed_cache", False):
              shared.topk_indices[: selected.shape[0]].copy_(selected)
 -        if self.role.is_candidate_source:
 +        if self.role.is_candidate_source and not envs.VLLM_ASCEND_V41_QLI_NO_CANDIDATE:
              shared.candidates[: candidates.shape[0]].copy_(candidates)
-         return shared.topk_indices[: hidden_states.shape[0]]
+         return shared.topk_indices[:num_tokens]
  
-@@ -836,6 +837,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
-         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
-         self._uses_a5_packed_cache = self._device_backend is not None
+@@ -911,6 +912,23 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+         text_config = vllm_config.model_config.hf_text_config
+         window_size = int(_config_value(text_config, "sliding_window", 0))
+         self._window_size = window_size
 +        # The packed-cache Triton slot-mapping kernel is gated to the A5 backend
 +        # upstream. Its contract is hardware-neutral (slot -> page/row + flat
 +        # slot), so A3 can select it explicitly; measured on 910B3 it compiles
 +        # and matches the eager chain on all ratio/skip combinations, at one
 +        # launch instead of ~106 host ops per call.
 +        self._triton_slot_mapping = bool(envs.VLLM_ASCEND_V41_TRITON_SLOT_MAPPING)
-         text_config = vllm_config.model_config.hf_text_config
-         window_size = int(_config_value(text_config, "sliding_window", 0))
-         query_metadata_size = V41_METADATA_BUFFER_SIZE if build_query_metadata else 0
-@@ -885,12 +892,54 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-             if name.endswith(".compressor.state_cache")
-         )
-         self._c2_full_source_rope: tuple[torch.Tensor, torch.Tensor] | None = None
-+        # ``build`` runs once per KV cache group per step (25+ times in a V4.1
-+        # decode step), and it does not depend on the layer. Everything in it
-+        # that is a function of the config alone is resolved once here: the
-+        # HF config object is served by a patched ``__getattribute__`` whose
-+        # missing-key fallback costs microseconds, so per-build reads add up.
++        # build() runs once per KV cache group per step and these values depend
++        # only on the config: resolve them once here. The HF config object is
++        # served by a patched __getattribute__ whose missing-key fallback costs
++        # microseconds, so per-build reads add up.
 +        self._text_config = text_config
-+        self._const_window_size = window_size
-+        # Resolved on first use (not here) so a cache layout that never builds
-+        # query metadata keeps tolerating a missing config key, as before.
 +        self._build_consts: dict[str, int] = {}
 +        # ``torch.where(cond, x, <python scalar>)`` materialises the scalar as a
 +        # 0-d device tensor on every call (~20 us each on NPU). Reuse one
 +        # tensor per constant and dtype instead.
 +        self._sentinel_tensors: dict[tuple[float, torch.dtype], torch.Tensor] = {}
 +        self._device = device
-         self._device_metadata_enabled = False
-         # Default to eager preparation. MRV2 temporarily sets this during
-         # FULL warmup/capture so producers and consumer waits share one graph.
+         spec = getattr(vllm_config, "speculative_config", None)
+         self._dspark_num_query_per_req = get_dspark_num_query_per_req(spec) if spec is not None else None
+         if self._cache_kind == "swa":
+@@ -975,6 +993,36 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
          self._device_metadata_in_graph = False
          self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
  
@@ -82,50 +72,46 @@ index 2f7c9c6..babe534 100644
 +
 +    def _n_local_heads(self) -> int:
 +        """Attention heads owned by this rank (config read memoised)."""
-+        return self._index_const("num_attention_heads") // self.vllm_config.parallel_config.tensor_parallel_size
++        return (
++            self._index_const("num_attention_heads")
++            // self.vllm_config.parallel_config.tensor_parallel_size
++        )
 +
      @classmethod
      def get_cudagraph_support(
          cls,
-@@ -1051,17 +1100,67 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-             slots = self._slot_mapping[:num_input_tokens]
-             flat_slots = None
+@@ -1182,20 +1230,61 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+             req.slot_mapping = self._slot_mapping[: req.num_input_tokens]
+             req.flat_slot_mapping = None
          else:
-+            # Slot mapping preparation depends only on the common metadata,
-+            # the compression ratio, the physical block size and the ring-state
-+            # policy.
++            shared = self.common_v41_metadata
++            skip_ring_update = bool(kwargs.get("skip_ring_state_update", False))
              # Scope ``shared`` to one framework KV cache group in the model
 -            # runner. Long KV and Indexer builders with the same physical
 -            # layout then share one persistent [T, 2] mapping, while every SWA
 -            # group owns a distinct mapping buffer.
--            slot_key = f"slot:coordinates:c{ratio}:b{storage_block_size}"
--            flat_slot_key = f"slot:flat:c{ratio}:b{storage_block_size}"
+-            slot_key = f"slot:coordinates:c{req.compress_ratio}:b{req.storage_block_size}"
+-            flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}"
+-            prepared_slots = self.common_v41_metadata.get(slot_key)
+-            prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
 +            # runner: every group owns its own physical blocks, so slot
-+            # mappings are only interchangeable inside a group. Builders that
-+            # resolve to the same layout there share one prepared mapping
-+            # instead of rebuilding the chain (~3 ``where`` plus
-+            # ``div``/``remainder``/``copy_``) into their own buffer.
-+            skip_ring_update = kwargs.get("skip_ring_state_update", False)
-+            slot_key = f"slot:coordinates:c{ratio}:b{storage_block_size}:s{int(skip_ring_update)}"
-+            # The flat mapping has no physical-block component, so Long KV and
-+            # Indexer builders with the same ratio share it even when their
-+            # storage block sizes differ.
-+            flat_slot_key = f"slot:flat:c{ratio}:s{int(skip_ring_update)}"
-             prepared_slots = shared.get(slot_key)
-             prepared_flat_slots = shared.get(flat_slot_key)
++            # mappings are only interchangeable inside a group. The skip-ring
++            # policy changes the validity mask, so it must be part of the key;
++            # otherwise a skip build would reuse a non-skip mapping.
++            slot_key = f"slot:coordinates:c{req.compress_ratio}:b{req.storage_block_size}:s{int(skip_ring_update)}"
++            flat_slot_key = f"slot:flat:c{req.compress_ratio}:b{req.storage_block_size}:s{int(skip_ring_update)}"
++            prepared_slots = shared.get(slot_key)
++            prepared_flat_slots = shared.get(flat_slot_key)
              if prepared_slots is None or prepared_flat_slots is None:
--                active_slots = common.slot_mapping[:num_input_tokens]
+-                active_slots = common.slot_mapping[: req.num_input_tokens]
 -                if self._uses_a5_packed_cache and active_slots.device.type == "npu":
-+                active_key = f"slot:active:c{ratio}"
++                raw_slots = common.slot_mapping[: req.num_input_tokens]
++                active_key = f"slot:active:c{req.compress_ratio}:x{int(compressed)}"
 +                active_slots = shared.get(active_key)
-+                raw_slots = shared.get("slot:raw")
-+                if raw_slots is None:
-+                    raw_slots = common.slot_mapping[:num_input_tokens]
-+                    shared["slot:raw"] = raw_slots
 +                if active_slots is None:
 +                    active_slots = raw_slots
-+                    if compressed and ratio != 1:
-+                        active_slots = compressed_slot_mapping(active_slots, ratio)
++                    if compressed and req.compress_ratio != 1:
++                        active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
 +                    shared[active_key] = active_slots
 +                if (
 +                    self._triton_slot_mapping
@@ -133,7 +119,7 @@ index 2f7c9c6..babe534 100644
 +                    # The kernel dereferences ``positions`` for ratio 2, while
 +                    # the eager chain only applies the parity mask when
 +                    # positions is present. Keep the eager path for that case.
-+                    and (positions is not None or not (compressed and ratio == 2))
++                    and (req.positions is not None or not (compressed and req.compress_ratio == 2))
 +                ):
 +                    # One launch instead of the eager ~100-op chain. The kernel
 +                    # applies the compression-ratio rule itself, so it must see
@@ -147,60 +133,72 @@ index 2f7c9c6..babe534 100644
 +
 +                    prepared_slots, prepared_flat_slots = build_packed_cache_slot_mapping(
 +                        raw_slots,
-+                        positions,
++                        req.positions,
 +                        common.query_start_loc,
-+                        num_input_tokens,
-+                        num_actual_reqs,
-+                        num_actual_tokens,
-+                        storage_block_size,
-+                        ratio if compressed else 1,
++                        req.num_input_tokens,
++                        req.num_actual_reqs,
++                        req.num_actual_tokens,
++                        req.storage_block_size,
++                        req.compress_ratio if compressed else 1,
 +                        skip_update=skip_ring_update,
-+                        coordinates_output=self._slot_mapping_2d[:num_input_tokens],
-+                        flat_output=self._flat_slot_mapping[:num_input_tokens],
++                        coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
++                        flat_output=self._flat_slot_mapping[: req.num_input_tokens],
 +                    )
-+                elif self._uses_a5_packed_cache and active_slots.device.type == "npu":
++                elif self._uses_a5_packed_cache and raw_slots.device.type == "npu":
                      assert self._device_backend is not None
                      prepared_slots, prepared_flat_slots = self._device_backend.build_packed_cache_slot_mapping(
-                         active_slots,
-@@ -1072,36 +1171,65 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-                         num_actual_tokens,
-                         storage_block_size,
-                         ratio if compressed else 1,
+-                        active_slots,
++                        raw_slots,
+                         req.positions,
+                         common.query_start_loc,
+                         req.num_input_tokens,
+@@ -1203,39 +1292,74 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+                         req.num_actual_tokens,
+                         req.storage_block_size,
+                         req.compress_ratio if compressed else 1,
 -                        skip_update=kwargs.get("skip_ring_state_update", False),
 +                        skip_update=skip_ring_update,
-                         coordinates_output=self._slot_mapping_2d[:num_input_tokens],
-                         flat_output=self._flat_slot_mapping[:num_input_tokens],
+                         coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
+                         flat_output=self._flat_slot_mapping[: req.num_input_tokens],
                      )
                  else:
--                    if compressed and ratio != 1:
--                        active_slots = compressed_slot_mapping(active_slots, ratio)
+-                    if compressed and req.compress_ratio != 1:
+-                        active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
+-                    # The common slot-mapping producer already marks padding as PAD.
 -                    valid = active_slots >= 0
--                    if compressed and ratio == 2:
+-                    if compressed and req.compress_ratio == 2:
 -                        if kwargs.get("skip_ring_state_update", False):
 -                            valid.zero_()
 -                        else:
--                            valid_end = common.query_start_loc[num_actual_reqs].clamp_max(num_actual_tokens)
--                            valid &= torch.arange(num_input_tokens, device=active_slots.device) < valid_end
--                            if positions is not None:
--                                valid &= positions.remainder(2) == 1
+-                            valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
+-                            valid &= torch.arange(req.num_input_tokens, device=active_slots.device) < valid_end
+-                            if req.positions is not None:
+-                                valid &= req.positions.remainder(2) == 1
 -                    physical = active_slots.clamp_min(0)
--                    self._slot_mapping_2d[:num_input_tokens, 0].copy_(
-+                    valid_key = f"slot:valid:c{ratio}:s{int(skip_ring_update)}"
+-                    self._slot_mapping_2d[: req.num_input_tokens, 0].copy_(
++                    valid_key = (
++                        f"slot:valid:c{req.compress_ratio}:x{int(compressed)}"
++                        f":s{int(skip_ring_update)}:n{req.num_input_tokens}"
++                    )
 +                    valid = shared.get(valid_key)
 +                    if valid is None:
++                        # The common slot-mapping producer already marks padding as PAD.
 +                        valid = active_slots >= 0
-+                        if compressed and ratio == 2:
++                        if compressed and req.compress_ratio == 2:
 +                            if skip_ring_update:
 +                                valid.zero_()
 +                            else:
-+                                valid_end = common.query_start_loc[num_actual_reqs].clamp_max(num_actual_tokens)
-+                                token_ids = shared.get("slot:arange")
++                                valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(
++                                    req.num_actual_tokens
++                                )
++                                arange_key = f"slot:arange:n{req.num_input_tokens}"
++                                token_ids = shared.get(arange_key)
 +                                if token_ids is None:
-+                                    token_ids = torch.arange(num_input_tokens, device=active_slots.device)
-+                                    shared["slot:arange"] = token_ids
++                                    token_ids = torch.arange(req.num_input_tokens, device=active_slots.device)
++                                    shared[arange_key] = token_ids
 +                                valid &= token_ids < valid_end
-+                                if positions is not None:
-+                                    valid &= positions.remainder(2) == 1
++                                if req.positions is not None:
++                                    valid &= req.positions.remainder(2) == 1
 +                        shared[valid_key] = valid
 +                    if prepared_slots is None:
 +                        # ``out=`` requires the destination and both operands to
@@ -219,76 +217,116 @@ index 2f7c9c6..babe534 100644
 +                        # have to be contiguous.
                          torch.where(
                              valid,
-                             torch.div(physical, storage_block_size, rounding_mode="floor"),
+                             torch.div(physical, req.storage_block_size, rounding_mode="floor"),
 -                            -1,
 +                            neg,
-+                            out=self._slot_mapping_2d[:num_input_tokens, 0],
++                            out=self._slot_mapping_2d[: req.num_input_tokens, 0],
                          )
 -                    )
--                    self._slot_mapping_2d[:num_input_tokens, 1].copy_(
--                        torch.where(valid, physical.remainder(storage_block_size), -1)
+-                    self._slot_mapping_2d[: req.num_input_tokens, 1].copy_(
+-                        torch.where(valid, physical.remainder(req.storage_block_size), -1)
 -                    )
--                    self._flat_slot_mapping[:num_input_tokens].copy_(torch.where(valid, active_slots, -1))
--                    prepared_slots = self._slot_mapping_2d[:num_input_tokens]
--                    prepared_flat_slots = self._flat_slot_mapping[:num_input_tokens]
+-                    self._flat_slot_mapping[: req.num_input_tokens].copy_(torch.where(valid, active_slots, -1))
+-                    prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+-                    prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
+-                self.common_v41_metadata[slot_key] = prepared_slots
+-                self.common_v41_metadata[flat_slot_key] = prepared_flat_slots
 +                        torch.where(
 +                            valid,
-+                            physical.remainder(storage_block_size),
++                            physical.remainder(req.storage_block_size),
 +                            neg,
-+                            out=self._slot_mapping_2d[:num_input_tokens, 1],
++                            out=self._slot_mapping_2d[: req.num_input_tokens, 1],
 +                        )
-+                        prepared_slots = self._slot_mapping_2d[:num_input_tokens]
++                        prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
 +                    if prepared_flat_slots is None:
 +                        flat_neg = self._sentinel(-1, self._flat_slot_mapping.dtype)
 +                        torch.where(
 +                            valid,
-+                            active_slots,
++                            active_slots.to(self._flat_slot_mapping.dtype),
 +                            flat_neg,
-+                            out=self._flat_slot_mapping[:num_input_tokens],
++                            out=self._flat_slot_mapping[: req.num_input_tokens],
 +                        )
-+                        prepared_flat_slots = self._flat_slot_mapping[:num_input_tokens]
-                 shared[slot_key] = prepared_slots
-                 shared[flat_slot_key] = prepared_flat_slots
-             slots = prepared_slots
-@@ -1131,28 +1259,20 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-                 rope = get_cos_and_sin_dsa(positions, use_cache=(coordinates["num_prefills"] == 0 or full_graph_mode))
-                 batch_shared["rope"] = rope
-             cos, sin = rope
++                        prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
++                shared[slot_key] = prepared_slots
++                shared[flat_slot_key] = prepared_flat_slots
+             req.slot_mapping = prepared_slots
+             req.flat_slot_mapping = prepared_flat_slots
+ 
+@@ -1454,26 +1578,30 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
+                 query_lens = ends - starts
+                 live = torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs
+                 used = (ends.clamp_max(req.num_actual_tokens) - starts).clamp_min(0)
+-                used = torch.where(live, used, 0)
++                used = torch.where(live, used, self._sentinel(0, used.dtype))
+                 if skip_ring_update:
+                     used = torch.zeros_like(used)
+                 ring_meta[0].copy_((req.seq_lens - query_lens).clamp_min(0))
+                 ring_meta[1].copy_(used)
+                 ring_meta[2].copy_(starts)
+                 ring_meta[3].copy_(starts)
+-                ring_meta[4].copy_(torch.where(used > 0, common.block_table_tensor[: req.num_reqs, 0], 0))
++                torch.where(
++                    used > 0,
++                    common.block_table_tensor[: req.num_reqs, 0],
++                    self._sentinel(0, ring_meta.dtype),
++                    out=ring_meta[4],
++                )
+                 valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
+                 valid = torch.arange(req.num_input_tokens, device=input_positions.device) < valid_end
+                 complete = (input_positions.remainder(2) == 1) & valid
+                 if skip_ring_update:
+                     complete = torch.zeros_like(complete)
+                 self._c2_complete_mask[: req.num_input_tokens].copy_(complete)
+-                self._c2_source_positions[: req.num_input_tokens].copy_(
+-                    torch.where(
+-                        complete,
+-                        input_positions - 1,
+-                        torch.zeros_like(input_positions),
+-                    )
++                torch.where(
++                    complete,
++                    input_positions - 1,
++                    self._sentinel(0, input_positions.dtype),
++                    out=self._c2_source_positions[: req.num_input_tokens],
+                 )
+                 if full_source_cos is not None and full_source_sin is not None:
+                     gather_idx = (
+@@ -1547,16 +1675,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
+         max_ori_seq_len: int,
+         **kwargs,
+     ) -> None:
 -        text_config = self.vllm_config.model_config.hf_text_config
--        window_size = int(_config_value(text_config, "sliding_window", 0))
-+        text_config = self._text_config
-+        window_size = self._const_window_size
-         if cache_kind == "swa":
--            # The window the mask floors on (this one) and the window the replay
--            # padding writes out (the spec's, through ``prefix_replay_tokens``)
--            # have to be the same number: the padding decides which slots the
--            # replayed tokens skip, and the floor decides which positions they can
--            # see. A drift between the two sources -- the text config here, the
--            # cache spec there -- pads one window and bounds another, which is a
--            # silent precision loss rather than a failure, so it is checked.
-+            # Upstream asserts the mask floor and the replay padding agree on
-+            # the window; keep it verbatim, only the value source is cached.
-             spec_window = int(getattr(spec, "sliding_window", window_size))
-             assert spec_window == window_size, (
-                 "SWA bounded replay pads the spec's sliding_window "
-                 f"({spec_window}) while the mask floors on the text config's ({window_size})."
-             )
--        n_local_heads = (
--            int(_config_value(text_config, "num_attention_heads"))
--            // self.vllm_config.parallel_config.tensor_parallel_size
+-        n_local_heads = int(
+-            kwargs.get(
+-                "num_query_heads",
+-                int(_config_value(text_config, "num_attention_heads"))
+-                // self.vllm_config.parallel_config.tensor_parallel_size,
+-            )
 -        )
--        n_local_heads = int(kwargs.get("num_query_heads", n_local_heads))
 -        head_dim = int(_config_value(text_config, "head_dim"))
 -        index_topk = int(_config_value(text_config, "index_topk"))
++        text_config = self._text_config
 +        assert text_config is not None
 +        n_local_heads = int(kwargs.get("num_query_heads", self._n_local_heads()))
 +        head_dim = self._index_const("head_dim")
 +        index_topk = self._index_const("index_topk")
-         ori_sparse_indices = kwargs.get("ori_sparse_indices")
-         ori_topk_length = None
-         replay_start = kwargs.get("replay_start")
-@@ -1373,9 +1493,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-                         batch_size=num_reqs,
+         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
+         metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
+         if (
+@@ -1762,8 +1885,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
+         self._build_qli_metadata(common, req, **kwargs)
+ 
+     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+-        text_config = self.vllm_config.model_config.hf_text_config
+-        index_topk = int(_config_value(text_config, "index_topk"))
++        text_config = self._text_config
++        assert text_config is not None
++        index_topk = self._index_const("index_topk")
+         if self._supports_device_ops and req.cache_kind == "index_k":
+             residual = req.cmp_residual
+ 
+@@ -1794,9 +1918,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
+                         batch_size=req.num_reqs,
                          max_seqlen_q=-1,
                          max_seqlen_k=-1,
 -                        num_heads_q=int(_config_value(text_config, "index_n_heads")),
@@ -298,8 +336,8 @@ index 2f7c9c6..babe534 100644
 +                        head_dim=self._index_const("index_head_dim"),
                          topk=index_topk,
                          mask_mode=3,
-                         cmp_ratio=ratio,
-@@ -1389,9 +1509,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+                         cmp_ratio=req.compress_ratio,
+@@ -1810,9 +1934,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
  
                  def build_qli_metadata() -> None:
                      value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
@@ -310,43 +348,4 @@ index 2f7c9c6..babe534 100644
 +                        self._index_const("index_head_dim"),
                          index_topk,
                          2,
-                         cu_seqlens_q=common.query_start_loc[: num_reqs + 1].int(),
-@@ -1464,26 +1584,30 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-                 query_lens = ends - starts
-                 live = torch.arange(num_reqs, device=starts.device) < num_actual_reqs
-                 used = (ends.clamp_max(num_actual_tokens) - starts).clamp_min(0)
--                used = torch.where(live, used, 0)
-+                used = torch.where(live, used, self._sentinel(0, used.dtype))
-                 if skip_ring_update:
-                     used = torch.zeros_like(used)
-                 ring_meta[0].copy_((seq_lens - query_lens).clamp_min(0))
-                 ring_meta[1].copy_(used)
-                 ring_meta[2].copy_(starts)
-                 ring_meta[3].copy_(starts)
--                ring_meta[4].copy_(torch.where(used > 0, common.block_table_tensor[:num_reqs, 0], 0))
-+                torch.where(
-+                    used > 0,
-+                    common.block_table_tensor[:num_reqs, 0],
-+                    self._sentinel(0, ring_meta.dtype),
-+                    out=ring_meta[4],
-+                )
-                 valid_end = common.query_start_loc[num_actual_reqs].clamp_max(num_actual_tokens)
-                 valid = torch.arange(num_input_tokens, device=input_positions.device) < valid_end
-                 complete = (input_positions.remainder(2) == 1) & valid
-                 if skip_ring_update:
-                     complete = torch.zeros_like(complete)
-                 self._c2_complete_mask[:num_input_tokens].copy_(complete)
--                self._c2_source_positions[:num_input_tokens].copy_(
--                    torch.where(
--                        complete,
--                        input_positions - 1,
--                        torch.zeros_like(input_positions),
--                    )
-+                torch.where(
-+                    complete,
-+                    input_positions - 1,
-+                    self._sentinel(0, input_positions.dtype),
-+                    out=self._c2_source_positions[:num_input_tokens],
-                 )
-                 if full_source_cos is not None and full_source_sin is not None:
-                     gather_idx = (
+                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),

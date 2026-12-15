@@ -34,6 +34,8 @@ BASE_SH_VERSION=1
 : "${BASE_PGO_SO_REL:=}"
 : "${BASE_PGO_DEST_HINT:=}"
 : "${BASE_PGO_ARTIFACT_PYVER:=}"
+: "${BASE_MRV1_SUPPORTED:=}"
+: "${BASE_O_PROJ_2D_GATE:=}"
 
 if [ -f "$BASE_CONF" ]; then
   # 逐行解析而不是 `source`：base.conf 是我们自己的、只含赋值，但用 allowlist 解析
@@ -65,7 +67,8 @@ if [ -f "$BASE_CONF" ]; then
     case "$_k" in
       BASE_IMAGE|BASE_IMAGE_ID|BASE_UPSTREAM_COMMIT|BASE_VLLM_COMMIT|BASE_CANN|\
       BASE_PYTHON_VER|BASE_TRITON_ASCEND|BASE_TREE_DIR|BASE_PGO_SO_REL|\
-      BASE_PGO_DEST_HINT|BASE_PGO_ARTIFACT_PYVER)
+      BASE_PGO_DEST_HINT|BASE_PGO_ARTIFACT_PYVER|BASE_MRV1_SUPPORTED|\
+      BASE_O_PROJ_2D_GATE)
         printf -v "$_k" '%s' "$_v" ;;
       *) : ;;                                   # 不认识的键静默忽略（向前兼容）
     esac
