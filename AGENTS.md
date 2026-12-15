@@ -348,12 +348,11 @@ V1 的完整内容保存在 `v1` 分支（`3d429b6`），补丁为单文件 1788
 
 | 分支 | 基座 | 内容 |
 |---|---|---|
-| `v0340` | **`v0.34.0rc1` (f76408ca5)** | ★ **当前**。CANN 9.3.0 / python 3.12.13 / triton 3.6.0.post2 / memcache 1.3.1。树目录 `tree-v0340/`（`BASE_TREE_DIR`），PGO 切回 `rc2/pgo/optim/pgo/`（3.12.13）。4 补丁（`0003` 退役）+ `vllm.patch`，MRV1 移除。**已起服并完成同机 A/B 实测** |
-| `v0320` | `v0.32.0rc1` (24487f4f4) | 上一轮基座，保留为可复现的对照臂。CANN 9.2.1 / python 3.12.16 / triton 3.6.0.post2。树目录 `tree-v0320/`，PGO 用 `rc2/pgo/optim/pgo-3.12.16/`。5 补丁 + `vllm.patch` |
-| `v0300` | `v0.30.0` (c09d3e20b) | 上一轮基座，保留为可复现的对照臂。树目录 `tree-v0300/`，PGO 同上。5 补丁 + `vllm.patch` |
-| `main` | `v0.30.0rc2` (8fde6d4e3) | rc2 基线（保留为可复现的对照臂）。补丁拆分为 `series.conf` + `patches/`，6 补丁含 `0101`；树目录 `tree/`，PGO 用仓库外 `rc2/pgo/optim/pgo/` |
-| `v1` | `v0.30.0rc2` | V1 旧版（`3d429b6`）。单文件 `vllm-ascend.patch` 1788 行，12 个 gate，`VLLM_USE_V2_MODEL_RUNNER=0` |
-| `v2` | `v0.30.0rc2` | 与 `main` 同 commit 的历史别名，保留兼容 |
+| `main` / `v0340` | **`v0.34.0rc1` (f76408ca5)** | ★ **当前主线**。CANN 9.3.0 / python 3.12.13 / triton 3.6.0.post2 / memcache 1.3.1。树目录 `tree-v0340/`（`BASE_TREE_DIR`），PGO 用 `rc2/pgo/optim/pgo/`（3.12.13）。4 补丁（`0003` 退役）+ `vllm.patch`，MRV1 移除。**已起服并完成同机 A/B 实测** |
+| `v0320` | `v0.32.0rc1` (24487f4f4) | 历史基座归档。CANN 9.2.1 / python 3.12.16 / triton 3.6.0.post2。树目录 `tree-v0320/`，PGO 用 `rc2/pgo/optim/pgo-3.12.16/`。5 补丁 + `vllm.patch` |
+| `v0300` | `v0.30.0` (c09d3e20b) | 历史基座归档。树目录 `tree-v0300/`，PGO 同上。5 补丁 + `vllm.patch` |
+| `v2` | `v0.30.0rc2` (8fde6d4e3) | 原 `v0.30.0rc2` 基线归档（6 补丁含 `0101`，`tree/`） |
+| `v1` | `v0.30.0rc2` | V1 旧版归档（`3d429b6`，单文件 1788 行，12 个 gate） |
 
 ### 7.1 为什么按基座开分支，而不是原地改
 
