@@ -33,7 +33,7 @@
 # =============================================================================
 
 KV_OFFLOAD="${KV_OFFLOAD:-0}"              # 1 = 挂 AscendStoreConnector + memcache
-KV_DRAM_GB="${KV_DRAM_GB:-2}"              # ★ 每 rank 的 DRAM 池，不是整机
+KV_DRAM_GB="${KV_DRAM_GB:-16}"              # ★ 每 rank 的 DRAM 池，不是整机
 KV_PROTOCOL="${KV_PROTOCOL:-host_shm}"     # 见 validate 里的实测说明，别随便改
 KV_WORLD_SIZE="${KV_WORLD_SIZE:-256}"      # 可登记的总 rank 上限；改了要重启 meta
 KV_META_NAME="${KV_META_NAME:-${NAME:-dsv41-rc2}-mmc-meta}"

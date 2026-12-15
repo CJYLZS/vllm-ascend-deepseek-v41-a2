@@ -73,7 +73,7 @@ FORCE=1 WAIT=1 bash start-server.sh                           # 重启 + 等 REA
 DRY_RUN=1 bash start-server.sh                                # 只打印 docker 命令，不起容器
 
 # 推荐线上配置：512K 上下文 + 16 GB/rank 外部 KV 池（整机 128 GiB）
-KV_OFFLOAD=1 KV_DRAM_GB=16 MAXLEN=524288 bash start-server.sh
+KV_OFFLOAD=1 MAXLEN=524288 bash start-server.sh
 
 # 仅建树与校验（不重启、不碰卡）
 PREPARE_ONLY=1 bash start-server.sh
@@ -112,7 +112,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
 | `CUDAGRAPH_SIZES` | 34 桶 | 上游 27 桶 + 补 7 个 `6N`，防止 draft 退回 eager |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
-| `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 2，线上推荐 16） |
+| `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
 | `PASSTHRU_ENVS_STR` | 5 gate + AIV | 覆盖会整串替换；仅追加时请保留默认 5 个 gate 与 `HCCL_OP_EXPANSION_MODE=AIV` |
 
