@@ -32,8 +32,27 @@
 | 聚合吞吐 (tok/s) | 183.3 | 400.4 | 642.5 | 1022.3 |
 | A_spec | 5.09 | 4.13 | 3.96 | 4.02 |
 
+**128K prompt → 1024 输出**（prefix cache 预热）：
+
+| 并发 | 1 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| **每步 ITL (ms)** | **26.05** | **36.06** | **45.73** | **60.17** |
+| 单流吞吐 (tok/s/流) | 159.4 | 92.6 | 60.5 | 40.5 |
+| 聚合吞吐 (tok/s) | 159.4 | 370.3 | 484.2 | 647.7 |
+| A_spec | 4.73 | 4.16 | 3.77 | 3.45 |
+| TTFT 中位数 (s) | 0.885 | 1.678 | 2.647 | 4.482 |
+
 - **HBM KV 容量**：**3,587,508 tokens**（并发 6.84x，单卡 KV 显存 16.63 GiB，`block_size=128`）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
+- **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
+
+```bash
+# 8K -> 512 / 1024
+python3 bench/bench.py --prompt-tokens 8192   --out-tokens 512  --conc 1,4,8,13 --reps 3
+python3 bench/bench.py --prompt-tokens 8192   --out-tokens 1024 --conc 1,4,8,16 --reps 3
+# 128K -> 1024
+python3 bench/bench.py --prompt-tokens 131072 --out-tokens 1024 --conc 1,4,8,16 --reps 3
+```
 
 ---
 
