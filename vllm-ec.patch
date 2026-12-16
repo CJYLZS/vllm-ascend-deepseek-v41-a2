@@ -1,0 +1,50 @@
+--- a/vllm/config/scheduler.py
++++ b/vllm/config/scheduler.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
++
+ from collections.abc import Callable
+ from dataclasses import InitVar
+ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
+@@ -349,6 +351,38 @@
+ 
+         self.max_num_encoder_input_tokens = self.max_num_batched_tokens
+         self.encoder_cache_size = self.max_num_batched_tokens
++        # [V41-EC-CACHE] Opt-in encoder budget knobs (default 0 = upstream):
++        #   *_ENCODER_CACHE_TOKENS   -> encoder_cache_size (capacity only, cheap:
++        #                                hidden_size x dtype per token, e.g. 10 KiB)
++        #   *_ENCODER_COMPUTE_TOKENS -> max_num_encoder_input_tokens (per-step
++        #                                budget; raises the MM profiling peak and the
++        #                                vision-tower activation peak -> KV loss / OOM)
++        # Raising capacity is what mitigates the "encoder cache full + prefix-cached
++        # image position => num_new_tokens = 0" scheduler hang. Keep COMPUTE at 0.
++        # NOTE: the historical single-knob patch mapped the capacity value to BOTH
++        # budgets; with the launcher default 32768 that made profiling/runtime
++        # encode 8x the BAT worth of image tokens (real-machine OOM, 2026-12-02).
++        _v41_ec_cache = int(
++            os.environ.get("V41_ENCODER_CACHE_TOKENS")
++            or os.environ.get("VLLM_ENCODER_CACHE_TOKENS")
++            or "0"
++        )
++        _v41_ec_compute = int(
++            os.environ.get("V41_ENCODER_COMPUTE_TOKENS")
++            or os.environ.get("VLLM_ENCODER_COMPUTE_TOKENS")
++            or "0"
++        )
++        if _v41_ec_cache > 0:
++            self.encoder_cache_size = _v41_ec_cache
++        if _v41_ec_compute > 0:
++            self.max_num_encoder_input_tokens = _v41_ec_compute
++        if _v41_ec_cache > 0 or _v41_ec_compute > 0:
++            logger.info_once(
++                "[V41-EC-CACHE] encoder_cache_size=%d compute_budget=%d (BAT=%d)",
++                self.encoder_cache_size,
++                self.max_num_encoder_input_tokens,
++                self.max_num_batched_tokens,
++            )
+ 
+         if self.enable_chunked_prefill:
+             logger.info_once(
