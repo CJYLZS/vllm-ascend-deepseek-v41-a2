@@ -89,8 +89,9 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 
 ### 4.3 128K 关键认知（防止误归因）
 
-- 无插桩下 `bench.py` 测得 `128K c=16` 比 `8K c=16` 慢 **+14.57 ms/步**（60.17 vs 45.60 ms），但**纯 decode 窗口（全流首 token 到齐后）实际只差 +1.81 ms/步**（49.27 vs 47.46 ms）。
-- 其余约 **12.8 ms** 来自 **128K 每请求末尾 128-token prefix cache miss**（`cached_tokens=130944/131072`）：16 流错峰进入，残差 prefill 与 decode 混批，既把 TTFT 拖到单发 `0.88 s` / 16 并发中位 `4.56 s`，又拉高整请求 ITL。
+- 无插桩下默认单线程 renderer（`--renderer-num-workers 1`）测得 `128K c=16` 比 `8K c=16` 慢 **+14.57 ms/步**（60.17 vs 45.60 ms），但**纯 decode 窗口实际只差 +1.81 ms/步**（49.27 vs 47.46 ms）。
+- 残差 1 / 16 / 128 token 的 TTFT 几乎一致（0.82–0.89 s）；单发 0.88 s 由 **前端 131K tokenize (~0.44 s)** + **worker eager prefill host 派发 (~0.44 s，NPU 计算仅 54 ms，349 ms 为 rank 到达偏斜等 AllReduce)** 两半构成。
+- 16 并发下默认单线程 tokenize 串行排队 6.3 s 导致请求错峰混批；开启 **`RENDERER_NUM_WORKERS=8`** 后，16 并发 tokenize 降到 1.34 s（−78.8%），`128K c=16` TTFT 从 4.48 s 降至 **2.16 s（−51.7%）**，整请求 ITL 从 60.17 ms 降至 **52.61 ms（−12.6%）**。
 
 ---
 
@@ -104,6 +105,7 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 | `HCCL_OP_EXPANSION_MODE=AIV` | 通信 −42%，每步 −10.8% | plog 8/8 rank 含 `aivMode[1]`；**与 `HCCL_DETERMINISTIC=true` 冲突** |
 | `MULTISTREAM_SHARED_EXPERT=1` | 每步 −1.3% ~ −4.6% | 日志含 `Shared expert split computation validation passed`；与 `enable_fused_mc2!=0` 互斥 |
 | PGO `libpython3.12.so.1.0` | 每步 −3.2% ~ −5.1% | 路径由 `base_pgo_dest` 探测，须与镜像 Python 小版本匹配（3.12.13） |
+| `RENDERER_NUM_WORKERS=8` | 128K c=16 TTFT −51.7%、ITL −12.6%、吞吐 +27.1%；8K 无回归 | 启动参数含 `--renderer-num-workers 8`；已接近 token-id 绕过前端的下限，暂无需调至 16 |
 
 ### 5.2 已实测否决（不要再开）
 
@@ -120,11 +122,11 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 - **阈值不触发 / 静默无效**：`quantized_all_reduce_config`（TP8 break-even 60 MiB，decode 单次载荷仅 0.94 MiB，降阈值净亏）；直接设 `attention_config.indexer_kv_dtype=int8/fp8`（当前 indexer 投影为 `W8A8_DYNAMIC` 且 A2 无 `NATIVE_INT8_SPARSE`，layer 过滤匹配 0 层，静默 no-op，需补丁适配）。
 - **已见底 / 上限过低**：Python host 调度（host-covered gap = 0.0 ms）；EPLB（单机随机偏斜，上限 <4%）；DSpark draft `lm_head` 量化（上限 ~0.23 ms/步）。
 
-### 5.4 后续高优先级候选方向（待推进）
+### 5.4 后续候选方向（按 ROI 排序）
 
-1. **128K 残差 Prefill / TTFT 定位与优化**：查清 99.9% cache hit 时末尾 128-token prefill 单发耗时 `0.88 s` / 16 并发 `4.56 s` 的根因（prefill Indexer vs Attention vs chunked-prefill 调度）。
-2. **`HcPre` / `HcPost` + `RmsNorm` 融合**（共 7.48 ms/步，占 15.5%）：评估 Triton 融合 kernel 减少访存与 launch，全场景通用。
-3. **A2 Indexer KV 低比特/带宽优化**（128K 占 5.46 ms，256K/512K 线性放大）：评估适配 `W8A8_DYNAMIC` 的 Indexer C8 缓存路径。
+1. **Prefill / Replay 纳入 ACLGraph（中长期最大杠杆）**：消除 worker eager prefill 的 391 ms / 20k CPU op host 派发（NPU 真实计算仅 54 ms），可进一步把 128K 单发 TTFT 从 ~0.88 s 压低并消除混批 ITL 残余开销。
+2. **A2 Indexer KV 低比特/带宽优化**（128K 占 5.46 ms，256K/512K 线性放大）：评估适配 `W8A8_DYNAMIC` 的 Indexer C8 缓存路径。
+3. **`HcPre` + `RmsNorm` AscendC 扩展融合（低优先级）**：已源码调研确认 `HcPost` 已融 residual、`HcPre` 为 CANN AscendC 算子（含 Cube matmul + 20 轮 Sinkhorn，**勿用 Triton 整算子重写**）；在 AscendC 内融合后续 `RmsNorm` 需重编译 custom op `.o`，decode 现实收益仅 **0.5~0.9 ms/步（1~2%）**。
 
 ---
 
@@ -133,7 +135,7 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 | 现象 / 事故 | 根因 | 处理 / 防护 |
 |---|---|---|
 | 改补丁未生效 | 旧判据只看 `.patches-applied` 存在 | 已改为序列指纹；强重建删 `$SRC_DIR/.patches-applied` |
-| PGO 静默失效（白丢 3~5%） | 容器内路径写死 python 小版本，docker 自动建空目录导致解释器仍加载自带库 | 已改为 `base_pgo_dest` 实时探测镜像内 `LIBDIR`；**凡带版本号的挂载禁止写死** |
+| PGO `libpython3.12.so.1.0` | 每步 −3.2% ~ −5.1% | 路径由 `base_pgo_dest` 探测，须与镜像 Python 小版本匹配（3.12.13） |
 | 换基座后 gate 静默失效或 `NameError` | 补丁借用上游内部辅助函数（如 `_strict_binary_env`），上游删掉后懒求值才爆 | 补丁自带 `_v41_binary_env()`，**不依赖上游非公开内部函数** |
 | 换基座误报“缺构建产物” | 强校验了上游已删除的 `_rust_tool_parser.abi3.so` | 仅硬校验跨基座存在的 `.so` 与 `vllm-rs` |
 | KV 池起得来但未接上 | 静默失效型；升级权重/镜像前未删旧 meta 容器 | 升级前 `docker rm -f <NAME>-mmc-meta`；核对 `grep -c 'Creating v1 connector'` = 8 |

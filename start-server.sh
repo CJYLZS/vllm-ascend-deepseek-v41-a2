@@ -56,6 +56,7 @@ MAXLEN="${MAXLEN:-1048576}"
 BAT="${BAT:-4096}"
 MAX_SEQS="${MAX_SEQS:-32}"
 GPU_UTIL="${GPU_UTIL:-0.92}"
+RENDERER_NUM_WORKERS="${RENDERER_NUM_WORKERS:-8}"
 BLOCK="${BLOCK:-128}"
 SPEC_TOKENS="${SPEC_TOKENS:-5}"
 # shared expert 多流：1=开（默认，实测每步 −1.3~−4.6%），0=关。见下方 ADDL_JSON 注释。
@@ -459,7 +460,7 @@ RUN_ARGS=(
   --served-model-name "$SERVED_NAME" --host 0.0.0.0 --port "$PORT"
   --tensor-parallel-size "$TP" --enable-expert-parallel
   --max-model-len "$MAXLEN" --max-num-batched-tokens "$BAT" --max-num-seqs "$MAX_SEQS"
-  --gpu-memory-utilization "$GPU_UTIL" --block-size "$BLOCK"
+  --gpu-memory-utilization "$GPU_UTIL" --block-size "$BLOCK" --renderer-num-workers "$RENDERER_NUM_WORKERS"
   --tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41
   --tool-call-parser deepseek_v41 --enable-auto-tool-choice --trust-remote-code
   --quantization ascend --safetensors-load-strategy lazy
@@ -496,7 +497,7 @@ fi
 {
   echo "=============================================================="
   echo "[start] $(date '+%F %T %Z') host=$(hostname -s) image=$IMAGE model=$MODEL"
-  echo "[start] bat=$BAT maxlen=$MAXLEN max_seqs=$MAX_SEQS util=$GPU_UTIL spec=$SPEC_TOKENS block=$BLOCK"
+  echo "[start] bat=$BAT maxlen=$MAXLEN max_seqs=$MAX_SEQS util=$GPU_UTIL spec=$SPEC_TOKENS block=$BLOCK renderer_workers=$RENDERER_NUM_WORKERS"
   echo "[start] src=$SRC_DIR"
   # 用 if/else 而不是 `[ ... ] && echo`：后者在本块里虽然不会被 set -e 打断
   # （&& 链里非末位的命令被豁免），但读起来像"可能静默退出"，改成显式分支。

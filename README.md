@@ -9,19 +9,10 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 5 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `0005` 槽位映射标量化，
+配置为 V2 runner + 5 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `0005` 槽位映射标量化 + `--renderer-num-workers 8`，
 `max_model_len=524288`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
-
-**8K prompt → 512 输出**：
-
-| 并发 | 1 | 4 | 8 | 13 |
-|---|---|---|---|---|
-| **每步 ITL (ms)** | **25.94** | **32.87** | **37.59** | **43.81** |
-| 单流吞吐 (tok/s/流) | 136.7 | 101.3 | 68.8 | 59.8 |
-| 聚合吞吐 (tok/s) | 136.7 | 405.3 | 550.2 | 777.5 |
-| A_spec | 4.03 | 4.07 | 3.69 | 3.57 |
 
 **8K prompt → 1024 输出**：
 
@@ -36,19 +27,18 @@
 
 | 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **26.05** | **36.06** | **45.73** | **60.17** |
-| 单流吞吐 (tok/s/流) | 159.4 | 92.6 | 60.5 | 40.5 |
-| 聚合吞吐 (tok/s) | 159.4 | 370.3 | 484.2 | 647.7 |
-| A_spec | 4.73 | 4.16 | 3.77 | 3.45 |
-| TTFT 中位数 (s) | 0.885 | 1.678 | 2.647 | 4.482 |
+| **每步 ITL (ms)** | **26.11** | **33.96** | **41.62** | **52.61** |
+| 单流吞吐 (tok/s/流) | 160.1 | 78.4 | 73.5 | 51.4 |
+| 聚合吞吐 (tok/s) | 160.1 | 313.6 | 588.0 | 822.9 |
+| A_spec | 4.83 | 3.62 | 3.97 | 3.42 |
+| TTFT 中位数 (s) | 0.883 | 1.508 | 1.885 | 2.163 |
 
 - **HBM KV 容量**：**3,587,508 tokens**（并发 6.84x，单卡 KV 显存 16.63 GiB，`block_size=128`）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
 - **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
 
 ```bash
-# 8K -> 512 / 1024
-python3 bench/bench.py --prompt-tokens 8192   --out-tokens 512  --conc 1,4,8,13 --reps 3
+# 8K -> 1024
 python3 bench/bench.py --prompt-tokens 8192   --out-tokens 1024 --conc 1,4,8,16 --reps 3
 # 128K -> 1024
 python3 bench/bench.py --prompt-tokens 131072 --out-tokens 1024 --conc 1,4,8,16 --reps 3
@@ -127,6 +117,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `BAT` | 4096 | `max_num_batched_tokens` |
 | `MAX_SEQS` | 32 | 最大并发序列数 |
 | `GPU_UTIL` | 0.92 | HBM 显存利用率上限 |
+| `RENDERER_NUM_WORKERS` | 8 | 前端多线程 tokenization worker 数（长上下文高并发避免单线程排队） |
 | `BLOCK` | 128 | prefix cache 块粒度 |
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
 | `CUDAGRAPH_SIZES` | 34 桶 | 上游 27 桶 + 补 7 个 `6N`，防止 draft 退回 eager |
