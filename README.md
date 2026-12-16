@@ -132,7 +132,20 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 ## 5. PGO 与 KV 外部池
 
-- **PGO libpython**：默认读取 `base.conf` 中的 `BASE_PGO_SO_REL`（指向仓库外 `3.12.13` 产物），挂载落点由 `base_pgo_dest` 从镜像实时探测（`/usr/local/python3.12.13/lib/libpython3.12.so.1.0`）。无 PGO 产物时传 `PGO=0`。
+- **PGO libpython**（官方镜像自带 Python 未启用 PGO/LTO，挂载 PGO+LTO 版 `libpython3.12.so.1.0` 可再降 ~3%–5% 每步时延；挂载落点由 `base_pgo_dest` 从镜像实时探测，外部用户提供三种方式）：
+  1. **直接下载预编译 Release Asset（推荐，aarch64 / openEuler 24.03 / Python 3.12.13）**：
+     ```bash
+     curl -LO https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2/releases/download/pgo-py3.12.13-aarch64/libpython3.12.so.1.0
+     curl -LO https://github.com/CJYLZS/vllm-ascend-deepseek-v41-a2/releases/download/pgo-py3.12.13-aarch64/libpython3.12.so.1.0.sha256
+     sha256sum -c libpython3.12.so.1.0.sha256
+     PGO_SO=$PWD/libpython3.12.so.1.0 KV_OFFLOAD=1 MAXLEN=524288 bash start-server.sh
+     ```
+  2. **基于当前镜像一键自编**（产物输出至 `pgo/optim/pgo/libpython3.12.so.1.0`，自动读取 `base.conf` 的 `BASE_IMAGE`，支持通过 `PGO_PYVER` 适配其他 Python 次版本）：
+     ```bash
+     bash pgo/build_scripts/00_ensure_pgo.sh
+     PGO_SO=$PWD/pgo/optim/pgo/libpython3.12.so.1.0 KV_OFFLOAD=1 MAXLEN=524288 bash start-server.sh
+     ```
+  3. **跳过 PGO**：直接传 `PGO=0 bash start-server.sh` 即可正常起服。
 - **KV 外部池（`KV_OFFLOAD=1`）**：使用 `AscendStoreConnector` + `memcache_hybrid 1.3.1`（`host_shm`），自动拉起配套 `*-mmc-meta` 容器（端口 `5100/6100/8100`）。
   - 切换权重或升级镜像版本重启前，需先清理旧 meta 容器：`docker rm -f <NAME>-mmc-meta`。
   - 验证命令：

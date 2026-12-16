@@ -5,6 +5,7 @@
 /tree/
 /tree-*/
 /runtime/
+/pgo/optim/
 
 # 通用
 *.log
