@@ -9,7 +9,7 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 5 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `0005` 槽位映射标量化 + `--renderer-num-workers 8`，
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
 `max_model_len=524288`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
@@ -18,20 +18,20 @@
 
 | 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **26.29** | **32.99** | **38.37** | **45.60** |
-| 单流吞吐 (tok/s/流) | 183.3 | 100.1 | 80.3 | 63.9 |
-| 聚合吞吐 (tok/s) | 183.3 | 400.4 | 642.5 | 1022.3 |
-| A_spec | 5.09 | 4.13 | 3.96 | 4.02 |
+| **每步 ITL (ms)** | **26.09** | **32.79** | **37.27** | **44.84** |
+| 单流吞吐 (tok/s/流) | 182.8 | 107.3 | 93.8 | 70.5 |
+| 聚合吞吐 (tok/s) | 182.8 | 429.1 | 750.0 | 1128.6 |
+| A_spec | 5.09 | 4.59 | 4.69 | 4.36 |
 
 **128K prompt → 1024 输出**（prefix cache 预热）：
 
 | 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **26.11** | **33.96** | **41.62** | **52.61** |
-| 单流吞吐 (tok/s/流) | 160.1 | 78.4 | 73.5 | 51.4 |
-| 聚合吞吐 (tok/s) | 160.1 | 313.6 | 588.0 | 822.9 |
-| A_spec | 4.83 | 3.62 | 3.97 | 3.42 |
-| TTFT 中位数 (s) | 0.883 | 1.508 | 1.885 | 2.163 |
+| **每步 ITL (ms)** | **26.23** | **32.91** | **38.18** | **47.99** |
+| 单流吞吐 (tok/s/流) | 157.3 | 91.9 | 72.9 | 56.9 |
+| 聚合吞吐 (tok/s) | 157.3 | 367.7 | 582.8 | 909.7 |
+| A_spec | 4.76 | 4.27 | 3.96 | 3.78 |
+| TTFT 中位数 (s) | 0.945 | 1.614 | 1.976 | 2.014 |
 
 - **HBM KV 容量**：**3,587,508 tokens**（并发 6.84x，单卡 KV 显存 16.63 GiB，`block_size=128`）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
@@ -124,7 +124,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
-| `PASSTHRU_ENVS_STR` | 5 gate + AIV | 覆盖会整串替换；仅追加时请保留默认 5 个 gate 与 `HCCL_OP_EXPANSION_MODE=AIV` |
+| `PASSTHRU_ENVS_STR` | 6 gate + AIV | 覆盖会整串替换；仅追加时请保留默认 6 个 gate 与 `HCCL_OP_EXPANSION_MODE=AIV` |
 
 内置 `--enable-prompt-tokens-details`，在 API 响应中返回 `cached_tokens` / `created_cache_tokens`。
 
@@ -155,9 +155,9 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 ---
 
-## 6. 5 个性能 Gate 与 AIV
+## 6. 6 个性能 Gate 与 AIV
 
-以下 5 个环境变量默认全为 `0`，由启动脚本自动透传为 `1`（在 import 期读取并固化进图，只能重启生效）：
+以下 6 个环境变量默认全为 `0`，由启动脚本自动透传为 `1`（在 import 期读取并固化进图，只能重启生效）：
 
 ```text
 VLLM_ASCEND_V41_TRITON_SLOT_MAPPING   单 launch Triton 槽位映射
@@ -165,6 +165,7 @@ VLLM_ASCEND_ROPE_INDEX_SELECT         cos/sin 走 index_select
 VLLM_ASCEND_V41_MOE_MASK_RANGE        连续 expert 区间比较
 VLLM_ASCEND_V41_QLI_NO_CANDIDATE      每层走 mode 3，关闭两级候选
 VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡省 ~550 MB 换 KV）
+VLLM_ASCEND_V41_TP_SHARD_QLI          decode 阶段按请求 TP 分片计算 QLI 并 AllGather（需 QLI_NO_CANDIDATE=1）
 ```
 
 同时默认注入 `HCCL_OP_EXPANSION_MODE=AIV`（单机对称 8 卡、非确定性模式有效；开启 `HCCL_DETERMINISTIC=true` 时会被压掉）。
@@ -177,7 +178,7 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 # 1) 探活
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health   # 期望 200
 
-# 2) 检查 5 个 gate 与 AIV 注入
+# 2) 检查 6 个 gate 与 AIV 注入
 docker inspect dsv41 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E 'VLLM_ASCEND|HCCL_OP_EXPANSION_MODE'
 
 # 3) 校验 AIV 生效（8 个 rank 各 1 份 plog）
@@ -192,14 +193,15 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-`series.conf` 包含 **4 个 `vllm-ascend` 补丁 + 1 个 `vllm` 侧补丁**：
+`series.conf` 包含 **5 个 `vllm-ascend` 补丁 + 1 个 `vllm` 侧补丁**：
 
 | 补丁 | 作用 |
 |---|---|
-| `0001-envs-gates.patch` | 在 `envs.py` 中自带 `_v41_binary_env()` 并定义上述 5 个 gate |
+| `0001-envs-gates.patch` | 在 `envs.py` 中自带 `_v41_binary_env()` 并定义上述 6 个 gate |
 | `0002-dsa-v41.patch` | `attention/dsa_v41.py`：`_sentinel`/配置缓存、`where(out=)` 原地写回、Triton 槽位映射、QLI no-candidate、槽位链复用 |
 | `0004-model-opts.patch` | `engram/layer.py`（wkv TP 分片）、`indexer.py`（QLI）、`model.py`（wkv 镜像）、`token_dispatcher.py`（mask-range）、`rope_dsv4.py`（index_select） |
 | `0005-packed-cache-slot-mapping-scalar.patch` | `ops/triton/packed_cache_slot_mapping.py`：int32 + 移位/掩码规避 A2 标量 64 位软除法瓶颈 |
+| `0006-tp-shard-qli.patch` | `attention/dsa_v41.py` + `models/deepseek_v41/indexer.py`：TP8 下按请求分片执行 QLI V3 并 AllGather 同步 `selected` 索引 |
 | `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 逃逸防护 |
 
 > 注：原 `0003-dsa-v1-o-proj-2d.patch` 已由上游 `#21782` 合入，在 `v0.34.0rc1` 中退役；原 `0101`（MRV2 抢占恢复修复）已由上游内置。

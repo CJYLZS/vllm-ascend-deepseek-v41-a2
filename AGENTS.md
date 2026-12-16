@@ -12,7 +12,7 @@
 
 1. **补丁只能基于镜像内的源码树**，不能 `git clone` 上游再打。镜像内预编译的 `.so` / `vllm-rs` 被 `.gitignore` 排除，必须与镜像配对；`start-server.sh` 已做前置硬校验。
 2. **改任何 patch 或 `series.conf` 必须触发重建树**。脚本通过**序列指纹**（`series.conf` + 各 patch md5 + `vllm.patch`）对比 `$SRC_DIR/.patches-applied` 决定是否重建。**不要改成“仅判断标记文件存在”**。
-3. **5 个 gate 少传不会报错，只会静默掉性能**。它们默认全 `0`，在 import 期读取并固化进图，只能重启切换。`start-server.sh` 有两道防护（建树后校验 `envs.py` 定义、`WAIT=1` 校验 V2 标记），修改时勿削弱。
+3. **6 个 gate 少传不会报错，只会静默掉性能**。它们默认全 `0`，在 import 期读取并固化进图，只能重启切换。`start-server.sh` 有两道防护（建树后校验 `envs.py` 定义、`WAIT=1` 校验 V2 标记），修改时勿削弱。
 4. **`README.md` 只写现状，不写历史**。退役补丁、踩坑过程、已否决实验全部记在本文档，不塞进 `README.md`。
 
 ---
@@ -26,7 +26,7 @@
 | `base.conf` / `base.sh` | 基座唯一配置源 + PGO 容器内 LIBDIR 实时探测 |
 | `start-server.sh` | 唯一起服入口（`DRY_RUN=1` / `PREPARE_ONLY=1` / `FORCE=1` / `WAIT=1`） |
 | `kv_offload.sh` | Memcache 外部 KV 池管理（默认 `KV_DRAM_GB=16`，整机 128 GiB） |
-| `series.conf` / `patches/` / `vllm.patch` | 4 个 `vllm-ascend` 补丁（`0001`/`0002`/`0004`/`0005`）+ 1 个 `vllm` 补丁 |
+| `series.conf` / `patches/` / `vllm.patch` | 5 个 `vllm-ascend` 补丁（`0001`/`0002`/`0004`/`0005`/`0006`）+ 1 个 `vllm` 补丁 |
 | `bench/bench.py` | 标准无依赖压测脚本（基于 `/metrics` 引擎计数器统计 `itl_ms`、`A_spec`） |
 | `tests/` | 单元测试（依赖外部 `_mock_deps`，仓库内不可直接跑） |
 
@@ -47,12 +47,12 @@ git checkout -b replay ours && git rebase base_new   # 真实冲突数
 
 ## 3. `start-server.sh` 关键机制与退出码
 
-- **`PASSTHRU_ENVS_STR`**：包含 **5 个 `VLLM_ASCEND_*` gate** + **`HCCL_OP_EXPANSION_MODE=AIV`**（共 6 条）。前 5 条受 `envs.py` 定义校验，`AIV` 不受校验——**改动时务必保留 `AIV`，否则静默慢 ~10%**。
+- **`PASSTHRU_ENVS_STR`**：包含 **6 个 `VLLM_ASCEND_*` gate** + **`HCCL_OP_EXPANSION_MODE=AIV`**（共 7 条）。前 6 条受 `envs.py` 定义校验，`AIV` 不受校验——**改动时务必保留 `AIV`，否则静默慢 ~10%**。
 - **`ALLOW_FOREIGN`**：默认放行 `deepseek-v4`（历史占位容器，勿动）。
 - **`set -euo pipefail` 安全**：读取可能不存在的文件必须 `|| true` 兜底。
 - **退出码**：`0`=`DRY_RUN` 正常结束；`1`=前置条件缺失/镜像或构建产物缺失/apply 失败；`2`=端口或 8 卡占用；`3`=gate 未定义或容器未创建；`4`=日志无 V2 worker 标记；`6`=KV MetaService 端口/就绪异常。
 
-### 5 个保留 Gate（均为 import 期读取、重启生效）
+### 6 个保留 Gate（均为 import 期读取、重启生效）
 
 ```text
 VLLM_ASCEND_V41_TRITON_SLOT_MAPPING   单 launch Triton 槽位映射
@@ -60,6 +60,7 @@ VLLM_ASCEND_ROPE_INDEX_SELECT         cos/sin 走 index_select
 VLLM_ASCEND_V41_MOE_MASK_RANGE        连续 expert 区间比较
 VLLM_ASCEND_V41_QLI_NO_CANDIDATE      每层走 mode 3，关掉两级候选
 VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡省 ~550 MB 换 KV）
+VLLM_ASCEND_V41_TP_SHARD_QLI          decode 阶段按请求 TP 分片计算 QLI 并 AllGather（需 QLI_NO_CANDIDATE=1）
 ```
 
 > 注：原 `VLLM_ASCEND_V41_O_PROJ_2D`（`0003`）已由 `v0.34.0rc1` 上游 `#21782` 内置（`M<=128` 自动走 2D matmul）；原 V1 的 6 个 `VLLM_ASCEND_DSPARK_*` 在 V2 不生效，已彻底移除。
@@ -101,7 +102,7 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 
 | 项 | 收益 | 生效自证 / 约束 |
 |---|---|---|
-| 5 个 V4.1 gate + `0005` 标量化槽位映射 | 综合显著加速 + 每卡省 ~550 MB 显存 | `docker inspect` 核对 5 个 `VLLM_ASCEND_*=1` |
+| 6 个 V4.1 gate + `0005` 标量化槽位映射 + `0006` TP8 QLI 分片 | 综合显著加速 + 每卡省 ~550 MB 显存；`0006` 令 128K c=8/c=16 ITL 再降 **−8.3%/−8.8%**、256K c=8 纯 decode 降 **−12.3%** | `docker inspect` 核对 6 个 `VLLM_ASCEND_*=1`（`TP_SHARD_QLI` 依赖 `QLI_NO_CANDIDATE=1`） |
 | `HCCL_OP_EXPANSION_MODE=AIV` | 通信 −42%，每步 −10.8% | plog 8/8 rank 含 `aivMode[1]`；**与 `HCCL_DETERMINISTIC=true` 冲突** |
 | `MULTISTREAM_SHARED_EXPERT=1` | 每步 −1.3% ~ −4.6% | 日志含 `Shared expert split computation validation passed`；与 `enable_fused_mc2!=0` 互斥 |
 | PGO `libpython3.12.so.1.0` | 每步 −3.2% ~ −5.1% | 路径由 `base_pgo_dest` 探测，须与镜像 Python 小版本匹配（3.12.13） |
@@ -119,13 +120,14 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 ### 5.3 已盘点确认 A2/TP8/W4A8 不适用或收益见底（无需再试）
 
 - **硬件/拓扑不适用**：`enable_fused_mc2=3`（shared-expert fusion，仅 A3/A5，A2 报 `NotImplementedError`）；`expert_offload_config`（仅 A5/TP1）；`finegrained_tp_config` 新字段（要求 TP1 或 GLM/Kimi）；`fp8_mode="native"`（当前权重为 `W4A8_DYNAMIC`）；`sparse_mla_shard_q` / `indexer_decode_cp` / `VLLM_USE_FUSED_MQA_TOPK` / `VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB`（仅 CUDA/SM100/ROCm，vllm-ascend 无引用）。
-- **阈值不触发 / 静默无效**：`quantized_all_reduce_config`（TP8 break-even 60 MiB，decode 单次载荷仅 0.94 MiB，降阈值净亏）；直接设 `attention_config.indexer_kv_dtype=int8/fp8`（当前 indexer 投影为 `W8A8_DYNAMIC` 且 A2 无 `NATIVE_INT8_SPARSE`，layer 过滤匹配 0 层，静默 no-op，需补丁适配）。
+- **阈值不触发 / 静默无效**：`quantized_all_reduce_config`（TP8 break-even 60 MiB，decode 单次载荷仅 0.94 MiB，降阈值净亏）；直接设 `attention_config.indexer_kv_dtype=int8/fp8`（对 V4.1 无效；源码实证 `cache_config.py:88-109` 与 `indexer.py:176-182` 在 A2 上默认已硬编码 Indexer K cache 为 INT8 + FP16 scale（C8），且 `aic-ascend910b-ops-info.json` 证实 `VllmAscendQuantLightningIndexerV2` 在 910B 上仅支持 `int8` Q/K；更低比特 MXFP4/C4 为 A5 专属硬件能力 `DSV41_PACKED_CACHE`，A2 无硬件算子）。
 - **已见底 / 上限过低**：Python host 调度（host-covered gap = 0.0 ms）；EPLB（单机随机偏斜，上限 <4%）；DSpark draft `lm_head` 量化（上限 ~0.23 ms/步）。
 
-### 5.4 后续候选方向（按 ROI 排序）
+### 5.4 后续候选方向（按 ROI 排序，基线见 `106.2:/tmp/base_v0340_r8/BASELINE_SUMMARY.md`）
 
-1. **Prefill / Replay 纳入 ACLGraph（中长期最大杠杆）**：消除 worker eager prefill 的 391 ms / 20k CPU op host 派发（NPU 真实计算仅 54 ms），可进一步把 128K 单发 TTFT 从 ~0.88 s 压低并消除混批 ITL 残余开销。
-2. **A2 Indexer KV 低比特/带宽优化**（128K 占 5.46 ms，256K/512K 线性放大）：评估适配 `W8A8_DYNAMIC` 的 Indexer C8 缓存路径。
+- **基线快照（`v0.34.0rc1` + `RENDERER_NUM_WORKERS=8`）**：纯 decode `8K c=16` **47.26 ms**、`128K c=16` **47.82 ms**、`256K c=8` **41.65 ms**；128K residual prefill（16-token miss）TTFT `c=1` **883.2 ms**、`c=16` **2103.4 ms**。
+1. **[待深化] Prefill / `dsv41_decoder_replay_forward` 纳入 ACLGraph**（MVP 实测见 `106.2:/tmp/exp_prefill_piecewise/MVP_REPORT.md`）：128K residual prefill worker span 479.9 ms 中计算仅 **48.9 ms**，eager host 派发 **428.3 ms（20,685 CPU op）** 导致 8-rank 偏斜等待 **341.6 ms**。已实测方案 A（`FULL_AND_PIECEWISE` + `splitting_ops` 含 `vllm::dsa_v41_forward` + 6 个 prefill 桶 `[16,32,64,128,144,192]`）：命中 144 桶时 `c=1` 128K residual 16 worker prefill span **479.9 → 274.3 ms（−42.9%）**、rank-skew 等待 **341.6 → 78.1 ms（−77.1%）**、端到端 `c=1` TTFT **883.2 → 753.9 ms（−14.6%）**；但暴露 3 个待解硬伤：① `decoder_replay_layers.py:175-178` 全局禁用 SWA replay 致超桶/长 prefill 大幅回归（residual 128 +25.6%~+37.6%，冷 131K 98.95 s）；② 128K `c=16` decode 出现 +5.7% 可疑回归（待剥离 `A_spec` 归因）；③ 剩余 prefill span 的 77%（211.6 ms）仍卡在 eager `dsa_v41_forward`。后续需先让 SWA replay 在回退 eager 时生效并排查 decode 回归。
+2. **[已采纳 · `0006-tp-shard-qli.patch`] TP8 Indexer QLI 按 Request 分片 + `AllGather`**：在 `dsa_v41.py`（`_build_qli_metadata`）与 `indexer.py`（`select_projected`）增加 `VLLM_ASCEND_V41_TP_SHARD_QLI=1`（需同时开启 `QLI_NO_CANDIDATE=1`），在 `num_reqs >= 2` 且等长 token 步（decode / FULL ACLGraph）按 request 分片执行 `npu_quant_lightning_indexer_v3` + `prepare_indexer_indices` 再 `tensor_model_parallel_all_gather`。实测正确性 100% 一致（`c=1/4/8/16` 全匹配）；rank0 `VllmAscendQuantLightningIndexerV2` 在 128K `c=16` 从 `5.47 → 1.04 ms`、256K `c=8` 从 `6.12 → 1.07 ms`（5.3×–5.7× 提速），8 层新增 `hcom_allGather_*` 总开销仅 `+0.10 ms`；端到端 `128K → 1024` `c=8/c=16` ITL 从 `41.62 / 52.61 ms` 降至 **`38.18 / 47.99 ms`（−8.3% / −8.8%）**，`256K c=8` 纯 decode 从 `41.65 → 36.53 ms`（**−12.3%**）。
 3. **`HcPre` + `RmsNorm` AscendC 扩展融合（低优先级）**：已源码调研确认 `HcPost` 已融 residual、`HcPre` 为 CANN AscendC 算子（含 Cube matmul + 20 轮 Sinkhorn，**勿用 Triton 整算子重写**）；在 AscendC 内融合后续 `RmsNorm` 需重编译 custom op `.o`，decode 现实收益仅 **0.5~0.9 ms/步（1~2%）**。
 
 ---

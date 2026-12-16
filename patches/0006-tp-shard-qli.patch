@@ -1,0 +1,211 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index e388c77..6797cae 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -8,6 +8,7 @@ before running the compressor, indexer and sparse-attention operators without
+ moving cache or scheduler knowledge back into the model.
+ """
+ 
++import os
+ from contextlib import contextmanager
+ from dataclasses import dataclass
+ from typing import Any
+@@ -17,6 +18,7 @@ import torch.nn.functional as F
+ from torch import nn
+ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+ from vllm.config import VllmConfig
++from vllm.distributed import get_tp_group
+ from vllm.forward_context import get_forward_context
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.utils.torch_utils import direct_register_custom_op
+@@ -132,6 +134,24 @@ direct_register_custom_op(
+ )
+ 
+ 
++_V41_TP_SHARD_QLI = (
++    os.environ.get("VLLM_ASCEND_V41_TP_SHARD_QLI", "0") == "1"
++    and os.environ.get("VLLM_ASCEND_V41_QLI_NO_CANDIDATE", "0") == "1"
++)
++
++
++def _slice_tp_shard(
++    tensor: torch.Tensor | None, r_start: int, r_end: int, total: int, shard_size: int
++) -> torch.Tensor | None:
++    if tensor is None:
++        return None
++    if r_end <= total:
++        return tensor[r_start:r_end]
++    if r_start >= total:
++        return tensor[0:shard_size]
++    return torch.cat([tensor[r_start:total], tensor[0 : r_end - total]], dim=0)
++
++
+ def _config_value(config: Any, name: str, default: Any = None) -> Any:
+     """Read one field from either an HF config object or a raw config dict."""
+     if isinstance(config, dict):
+@@ -239,6 +259,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
+     smla_metadata: torch.Tensor | None = None
+     a5_smla_plans: dict[int, torch.Tensor] | None = None
+     qli_metadata: torch.Tensor | None = None
++    qli_tp_shard: bool = False
+     cmp_residual: torch.Tensor | None = None
+     c2_ring_metadata: torch.Tensor | None = None
+     c2_complete_mask: torch.Tensor | None = None
+@@ -1931,19 +1952,44 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
+                     )
+                     self._qli_metadata.copy_(value)
+             else:
++                tp_group = get_tp_group()
++                tp_size = tp_group.world_size
++                tp_rank = tp_group.rank_in_group
++                max_q_len = int(getattr(common, "max_query_len", 0))
++                can_shard = (
++                    _V41_TP_SHARD_QLI
++                    and tp_size > 1
++                    and req.num_reqs >= 2
++                    and max_q_len > 0
++                    and req.num_input_tokens == req.num_reqs * max_q_len
++                )
++                req.qli_tp_shard = can_shard
+ 
+                 def build_qli_metadata() -> None:
++                    if can_shard:
++                        shard_reqs = (req.num_reqs + tp_size - 1) // tp_size
++                        r_start = tp_rank * shard_reqs
++                        r_end = r_start + shard_reqs
++                        cu_q = common.query_start_loc[: shard_reqs + 1].int()
++                        seq_k = _slice_tp_shard(req.cache_seq_lens, r_start, r_end, req.num_reqs, shard_reqs)
++                        res_k = _slice_tp_shard(residual, r_start, r_end, req.num_reqs, shard_reqs)
++                        b_size = shard_reqs
++                    else:
++                        cu_q = common.query_start_loc[: req.num_reqs + 1].int()
++                        seq_k = req.cache_seq_lens
++                        res_k = residual
++                        b_size = req.num_reqs
+                     value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                         self._index_const("index_n_heads"),
+                         1,
+                         self._index_const("index_head_dim"),
+                         index_topk,
+                         2,
+-                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int(),
+-                        seqused_k=req.cache_seq_lens,
+-                        cmp_residual_k=residual,
+-                        batch_size=req.num_reqs,
+-                        max_seqlen_q=int(getattr(common, "max_query_len", 0)),
++                        cu_seqlens_q=cu_q,
++                        seqused_k=seq_k,
++                        cmp_residual_k=res_k,
++                        batch_size=b_size,
++                        max_seqlen_q=max_q_len,
+                         max_seqlen_k=req.max_cache_seq_len,
+                         layout_q="TND",
+                         layout_k="PA_BBND",
+diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
+index a574d37..31f64a9 100644
+--- a/vllm_ascend/models/deepseek_v41/indexer.py
++++ b/vllm_ascend/models/deepseek_v41/indexer.py
+@@ -10,6 +10,7 @@ from typing import cast
+ import torch
+ import torch_npu
+ from torch import nn
++from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ 
+@@ -54,6 +55,18 @@ _QLI_NO_CANDIDATE = os.environ.get("VLLM_ASCEND_V41_QLI_NO_CANDIDATE", "0") == "
+ _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
+ 
+ 
++def _slice_tp_shard(
++    tensor: torch.Tensor | None, r_start: int, r_end: int, total: int, shard_size: int
++) -> torch.Tensor | None:
++    if tensor is None:
++        return None
++    if r_end <= total:
++        return tensor[r_start:r_end]
++    if r_start >= total:
++        return tensor[0:shard_size]
++    return torch.cat([tensor[r_start:total], tensor[0 : r_end - total]], dim=0)
++
++
+ class DeepseekV41Indexer(nn.Module):
+     """Small side attention that selects compressed KV positions.
+ 
+@@ -334,6 +347,76 @@ class DeepseekV41Indexer(nn.Module):
+         weights = weights.to(torch.float16)
+         key, key_scale = source_cache
+         key_scale = key_scale.squeeze(-1)  # Preserve the Hybrid cache page stride.
++
++        num_reqs = int(getattr(source_metadata, "num_reqs", 0))
++        num_tokens = int(quantized_query.shape[0])
++        use_tp_shard = (
++            bool(getattr(source_metadata, "qli_tp_shard", False))
++            and not is_candidate_source
++            and not uses_candidate_filter
++            and num_reqs >= 2
++            and num_tokens > 0
++            and num_tokens % num_reqs == 0
++        )
++        if use_tp_shard:
++            tp_group = get_tp_group()
++            tp_size = tp_group.world_size
++            tp_rank = tp_group.rank_in_group
++            q_len = num_tokens // num_reqs
++            shard_reqs = (num_reqs + tp_size - 1) // tp_size
++            shard_tokens = shard_reqs * q_len
++            r_start = tp_rank * shard_reqs
++            r_end = r_start + shard_reqs
++            t_start = r_start * q_len
++            t_end = r_end * q_len
++            q_local = _slice_tp_shard(quantized_query, t_start, t_end, num_tokens, shard_tokens)
++            w_local = _slice_tp_shard(weights, t_start, t_end, num_tokens, shard_tokens)
++            qs_local = _slice_tp_shard(query_scale, t_start, t_end, num_tokens, shard_tokens)
++            pos_local = _slice_tp_shard(positions, t_start, t_end, num_tokens, shard_tokens)
++            cu_seqlens_q = source_metadata.query_start_loc[: shard_reqs + 1]
++            seqused_k = _slice_tp_shard(source_metadata.cache_seq_lens, r_start, r_end, num_reqs, shard_reqs)
++            residual = _slice_tp_shard(source_metadata.cmp_residual, r_start, r_end, num_reqs, shard_reqs)
++            bt_local = _slice_tp_shard(source_metadata.block_table, r_start, r_end, num_reqs, shard_reqs)
++            op_metadata = source_metadata.qli_metadata
++            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
++            selected_local, _, _, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v3(
++                q_local,
++                key,
++                w_local,
++                qs_local,
++                key_scale,
++                topk,
++                2,
++                block_table=bt_local,
++                metadata=op_metadata,
++                candidate_topk_index=None,
++                candidate_block_length=None,
++                candidate_mode=3,
++                candidate_topk_blocks=candidate_topk_blocks,
++                candidate_block_size=candidate_block_size,
++                cu_seqlens_q=cu_seqlens_q,
++                seqused_k=seqused_k,
++                cmp_residual_k=residual,
++                max_seqlen_q=source_metadata.max_query_len,
++                layout_q="TND",
++                layout_k="PA_BBND",
++                mask_mode=3,
++                cmp_ratio=self.compress_ratio,
++            )
++            prepared_local = prepare_indexer_indices(
++                selected_local.squeeze(1),
++                pos_local,
++                self.compress_ratio,
++                indices_output=None,
++                lengths_output=None,
++            )
++            gathered = tensor_model_parallel_all_gather(prepared_local.contiguous(), dim=0)
++            selected = gathered[:num_tokens]
++            if indices_output is not None:
++                indices_output.copy_(selected)
++                return indices_output, candidates
++            return selected, candidates
++
+         cu_seqlens_q = source_metadata.query_start_loc
+         seqused_k = source_metadata.cache_seq_lens
+         residual = source_metadata.cmp_residual

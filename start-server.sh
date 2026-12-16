@@ -88,15 +88,16 @@ source "$HERE/kv_offload.sh"
 # 缺 6N 时 ACL graph 补位会把 draft 打回 eager，实测每输出时延 +26%）。
 CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES:-1,2,4,8,16,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192}"
 
-# 5 个开关，**全部是"静默失效"型**：不传服务照常起，只是白丢收益，日志不报错。
+# 6 个开关，**全部是"静默失效"型**：不传服务照常起，只是白丢收益，日志不报错。
 # v0.34 起 MRV1 已移除，V1 专属的 6 个 VLLM_ASCEND_DSPARK_* 不再存在；0003 退役
-# 后 VLLM_ASCEND_V41_O_PROJ_2D 也已由上游 8a26fe80a 内置，因此本分支只保留 5 个。
+# 后 VLLM_ASCEND_V41_O_PROJ_2D 也已由上游 8a26fe80a 内置；新增 0006 TP8 QLI 分片。
 PASSTHRU_ENVS_STR="${PASSTHRU_ENVS_STR:-\
 -e VLLM_ASCEND_V41_TRITON_SLOT_MAPPING=1 \
 -e VLLM_ASCEND_ROPE_INDEX_SELECT=1 \
 -e VLLM_ASCEND_V41_MOE_MASK_RANGE=1 \
 -e VLLM_ASCEND_V41_QLI_NO_CANDIDATE=1 \
 -e VLLM_ASCEND_V41_ENGRAM_WKV_TP=1 \
+-e VLLM_ASCEND_V41_TP_SHARD_QLI=1 \
 -e HCCL_OP_EXPANSION_MODE=AIV}"
 
 # 最后一行的 HCCL_OP_EXPANSION_MODE=AIV 不是 VLLM_ASCEND_* gate，不受下面那道

@@ -1,5 +1,5 @@
 diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
-index 7924158..e56700f 100644
+index a81b8b7..d89a139 100644
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
 @@ -48,6 +48,18 @@ def _bool_env(name: str, default: bool) -> bool:
@@ -21,7 +21,7 @@ index 7924158..e56700f 100644
  env_variables: dict[str, Callable[[], Any]] = {
      # max compile thread number for package building. Usually, it is set to
      # the number of CPU cores. If not set, the default value is None, which
-@@ -90,6 +102,41 @@ env_variables: dict[str, Callable[[], Any]] = {
+@@ -90,6 +102,45 @@ env_variables: dict[str, Callable[[], Any]] = {
      # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
      # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
      "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
@@ -60,6 +60,10 @@ index 7924158..e56700f 100644
 +    # weight on every rank. Same per-element arithmetic, lower HBM footprint.
 +    # Not sensitive.
 +    "VLLM_ASCEND_V41_ENGRAM_WKV_TP": lambda: _v41_binary_env("VLLM_ASCEND_V41_ENGRAM_WKV_TP"),
++    # Shard the 32-head Indexer QLI across TP ranks by request/tokens in decode
++    # and all-gather selected indices (requires QLI_NO_CANDIDATE=1; mathematically
++    # equivalent unfiltered TopK, removes redundant 8-rank indexer work). Not sensitive.
++    "VLLM_ASCEND_V41_TP_SHARD_QLI": lambda: _v41_binary_env("VLLM_ASCEND_V41_TP_SHARD_QLI"),
  }
  
  # end-env-vars-definition
