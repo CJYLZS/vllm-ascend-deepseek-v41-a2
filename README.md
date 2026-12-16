@@ -34,7 +34,7 @@
 | A_spec | 3.24 | 3.95 | 3.94 | 3.72 |
 | TTFT 中位数 (s) | **0.774** | **1.429** | **1.801** | **2.126** |
 
-- **HBM KV 容量**：**3,452,930 tokens**（并发 6.59x，单卡 KV 显存 16.00 GiB，`block_size=128`；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
+- **HBM KV 容量**：**3,716,215 tokens**（并发 7.09x，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`，实测峰值 HBM 64,294 / 65,536 MB、余量约 1.21 GiB；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
 - **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
 
@@ -117,7 +117,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `MAXLEN` | 1048576 | 线上常用 `524288`；改动会使编译缓存失效 |
 | `BAT` | 4096 | `max_num_batched_tokens` |
 | `MAX_SEQS` | 32 | 最大并发序列数 |
-| `GPU_UTIL` | 0.92 | HBM 显存利用率上限 |
+| `GPU_UTIL` | 0.94 | HBM 显存利用率上限（实测峰值 64,294 / 65,536 MB，留有约 1.21 GiB 余量） |
 | `RENDERER_NUM_WORKERS` | 8 | 前端多线程 tokenization worker 数（长上下文高并发避免单线程排队） |
 | `BLOCK` | 128 | prefix cache 块粒度 |
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
