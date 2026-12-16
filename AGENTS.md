@@ -26,7 +26,7 @@
 | `base.conf` / `base.sh` | 基座唯一配置源 + PGO 容器内 LIBDIR 实时探测 |
 | `start-server.sh` | 唯一起服入口（`DRY_RUN=1` / `PREPARE_ONLY=1` / `FORCE=1` / `WAIT=1`） |
 | `kv_offload.sh` | Memcache 外部 KV 池管理（默认 `KV_DRAM_GB=16`，整机 128 GiB） |
-| `series.conf` / `patches/` / `vllm.patch` | 5 个 `vllm-ascend` 补丁（`0001`/`0002`/`0004`/`0005`/`0006`）+ 1 个 `vllm` 补丁 |
+| `series.conf` / `patches/` / `vllm.patch` | 6 个 `vllm-ascend` 补丁（`0001`/`0002`/`0004`/`0005`/`0006`/`0007`）+ 1 个 `vllm` 补丁 |
 | `bench/bench.py` | 标准无依赖压测脚本（基于 `/metrics` 引擎计数器统计 `itl_ms`、`A_spec`） |
 | `tests/` | 单元测试（依赖外部 `_mock_deps`，仓库内不可直接跑） |
 
@@ -47,7 +47,7 @@ git checkout -b replay ours && git rebase base_new   # 真实冲突数
 
 ## 3. `start-server.sh` 关键机制与退出码
 
-- **`PASSTHRU_ENVS_STR`**：包含 **6 个 `VLLM_ASCEND_*` gate** + **`HCCL_OP_EXPANSION_MODE=AIV`**（共 7 条）。前 6 条受 `envs.py` 定义校验，`AIV` 不受校验——**改动时务必保留 `AIV`，否则静默慢 ~10%**。
+- **`PASSTHRU_ENVS_STR`**：包含 **6 个 `VLLM_ASCEND_*` gate** + **`HCCL_OP_EXPANSION_MODE=AIV`** + **`VLLM_USE_BREAKABLE_CUDAGRAPH=1`**（共 8 条）。前 6 条受 `envs.py` 定义校验，`AIV` 与 `VLLM_USE_BREAKABLE_CUDAGRAPH`（上游运行时分段图开关，与 `0007` 和 `FULL_AND_PIECEWISE` 配套）不受校验——**改动时务必保留 `AIV`，否则静默慢 ~10%**。
 - **`ALLOW_FOREIGN`**：默认放行 `deepseek-v4`（历史占位容器，勿动）。
 - **`set -euo pipefail` 安全**：读取可能不存在的文件必须 `|| true` 兜底。
 - **退出码**：`0`=`DRY_RUN` 正常结束；`1`=前置条件缺失/镜像或构建产物缺失/apply 失败；`2`=端口或 8 卡占用；`3`=gate 未定义或容器未创建；`4`=日志无 V2 worker 标记；`6`=KV MetaService 端口/就绪异常。
@@ -126,7 +126,7 @@ VLLM_ASCEND_V41_TP_SHARD_QLI          decode 阶段按请求 TP 分片计算 QLI
 ### 5.4 后续候选方向（按 ROI 排序，基线见 `106.2:/tmp/base_v0340_r8/BASELINE_SUMMARY.md`）
 
 - **基线快照（`v0.34.0rc1` + `RENDERER_NUM_WORKERS=8`）**：纯 decode `8K c=16` **47.26 ms**、`128K c=16` **47.82 ms**、`256K c=8` **41.65 ms**；128K residual prefill（16-token miss）TTFT `c=1` **883.2 ms**、`c=16` **2103.4 ms**。
-1. **[待深化] Prefill / `dsv41_decoder_replay_forward` 纳入 ACLGraph**（MVP 实测见 `106.2:/tmp/exp_prefill_piecewise/MVP_REPORT.md`）：128K residual prefill worker span 479.9 ms 中计算仅 **48.9 ms**，eager host 派发 **428.3 ms（20,685 CPU op）** 导致 8-rank 偏斜等待 **341.6 ms**。已实测方案 A（`FULL_AND_PIECEWISE` + `splitting_ops` 含 `vllm::dsa_v41_forward` + 6 个 prefill 桶 `[16,32,64,128,144,192]`）：命中 144 桶时 `c=1` 128K residual 16 worker prefill span **479.9 → 274.3 ms（−42.9%）**、rank-skew 等待 **341.6 → 78.1 ms（−77.1%）**、端到端 `c=1` TTFT **883.2 → 753.9 ms（−14.6%）**；但暴露 3 个待解硬伤：① `decoder_replay_layers.py:175-178` 全局禁用 SWA replay 致超桶/长 prefill 大幅回归（residual 128 +25.6%~+37.6%，冷 131K 98.95 s）；② 128K `c=16` decode 出现 +5.7% 可疑回归（待剥离 `A_spec` 归因）；③ 剩余 prefill span 的 77%（211.6 ms）仍卡在 eager `dsa_v41_forward`。后续需先让 SWA replay 在回退 eager 时生效并排查 decode 回归。
+1. **[已采纳 · `0007-breakable-piecewise-swa-replay.patch`] Breakable `PIECEWISE` ACLGraph + SWA Bounded Replay**：放弃 FX 拆分路线（此前 `splitting_ops` 路线会导致 SWA replay 被禁用、冷 131K 退化至 98.95 s 且 128K `c=16` decode 疑退化 +5.7%），改用上游运行时分段开关 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` + `FULL_AND_PIECEWISE` + 7 个 prefill 桶 `[16,32,64,128,144,192,256]`，并在 `0007` 中完成 3 处适配：① `decoder_replay_layers.py` 在 `FULL_AND_PIECEWISE` + breakable 开启时保留 SWA bounded replay；② `model.py` 仅在 `CUDAGraphMode.FULL` 走 `captured_engram_inputs` 辅助流捕获，`PIECEWISE` 捕获绑固定缓冲区；③ `aclgraph_utils.py` 的 `ModelAclGraphManager.run_pw_graph` 在回放前调用 `prepare_engram()` 同步刷新。106.2 实测（`tree-v0340` 含 `0001..0007`）：`128K res=16 c=1` worker prefill span **479.9 → 249.7 ms（−48.0%）**、CPU ops `24,497 → 12,513`，命中全部 40 层 PIECEWISE 图（41 个 graph id）；`exp1a` `c=1` TTFT `res=1/16/128` 降至 **`0.684 / 0.717 / 0.721 s`**（6 桶 `[16..192]` 时 `res=128` 为 `0.950 s`，加 `256` 桶仅多扣 **109 tokens KV** 与 1 s 捕获）；热态后冷 131K（`cached=0`）恢复至 **`10.98 s`**（首条触发 Triton SWA kernel 编译时 98.45 s）；纯 decode **零回归**（`128K c=16` **`42.23 ms`** @ `A_spec=5.993`，`256K c=8` **`35.92 ms`** @ `A_spec=6.000`）；端到端 `8K/128K -> 1024` `c=1/4/8` TTFT 显著下降、ITL 持平略优。KV 容量由 `0006` 的 `3,587,508` 降至 `3,452,930` tokens（**−3.75%**，16.00 GiB）。剩余优化空间为 eager `dsa_v41_forward` 本体的 40 层 host 开销（约 211 ms）。
 2. **[已采纳 · `0006-tp-shard-qli.patch`] TP8 Indexer QLI 按 Request 分片 + `AllGather`**：在 `dsa_v41.py`（`_build_qli_metadata`）与 `indexer.py`（`select_projected`）增加 `VLLM_ASCEND_V41_TP_SHARD_QLI=1`（需同时开启 `QLI_NO_CANDIDATE=1`），在 `num_reqs >= 2` 且等长 token 步（decode / FULL ACLGraph）按 request 分片执行 `npu_quant_lightning_indexer_v3` + `prepare_indexer_indices` 再 `tensor_model_parallel_all_gather`。实测正确性 100% 一致（`c=1/4/8/16` 全匹配）；rank0 `VllmAscendQuantLightningIndexerV2` 在 128K `c=16` 从 `5.47 → 1.04 ms`、256K `c=8` 从 `6.12 → 1.07 ms`（5.3×–5.7× 提速），8 层新增 `hcom_allGather_*` 总开销仅 `+0.10 ms`；端到端 `128K → 1024` `c=8/c=16` ITL 从 `41.62 / 52.61 ms` 降至 **`38.18 / 47.99 ms`（−8.3% / −8.8%）**，`256K c=8` 纯 decode 从 `41.65 → 36.53 ms`（**−12.3%**）。
 3. **`HcPre` + `RmsNorm` AscendC 扩展融合（低优先级）**：已源码调研确认 `HcPost` 已融 residual、`HcPre` 为 CANN AscendC 算子（含 Cube matmul + 20 轮 Sinkhorn，**勿用 Triton 整算子重写**）；在 AscendC 内融合后续 `RmsNorm` 需重编译 custom op `.o`，decode 现实收益仅 **0.5~0.9 ms/步（1~2%）**。
 

@@ -9,7 +9,7 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，7 个 prefill 桶 `[16..256]` + SWA bounded replay）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
 `max_model_len=524288`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
@@ -18,22 +18,23 @@
 
 | 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **26.09** | **32.79** | **37.27** | **44.84** |
-| 单流吞吐 (tok/s/流) | 182.8 | 107.3 | 93.8 | 70.5 |
-| 聚合吞吐 (tok/s) | 182.8 | 429.1 | 750.0 | 1128.6 |
-| A_spec | 5.09 | 4.59 | 4.69 | 4.36 |
+| **每步 ITL (ms)** | **25.26** | **32.20** | **37.31** | **44.49** |
+| 单流吞吐 (tok/s/流) | 190.9 | 135.9 | 80.5 | 66.5 |
+| 聚合吞吐 (tok/s) | 190.9 | 543.6 | 644.0 | 1064.0 |
+| A_spec | 5.02 | 4.72 | 3.87 | 4.04 |
+| TTFT 中位数 (s) | **0.256** | **0.731** | **0.771** | **0.815** |
 
 **128K prompt → 1024 输出**（prefix cache 预热）：
 
 | 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **26.23** | **32.91** | **38.18** | **47.99** |
-| 单流吞吐 (tok/s/流) | 157.3 | 91.9 | 72.9 | 56.9 |
-| 聚合吞吐 (tok/s) | 157.3 | 367.7 | 582.8 | 909.7 |
-| A_spec | 4.76 | 4.27 | 3.96 | 3.78 |
-| TTFT 中位数 (s) | 0.945 | 1.614 | 1.976 | 2.014 |
+| **每步 ITL (ms)** | **25.91** | **32.75** | **38.65** | **47.54** |
+| 单流吞吐 (tok/s/流) | 114.8 | 95.7 | 75.0 | 59.1 |
+| 聚合吞吐 (tok/s) | 114.8 | 382.7 | 600.4 | 945.2 |
+| A_spec | 3.24 | 3.95 | 3.94 | 3.72 |
+| TTFT 中位数 (s) | **0.774** | **1.429** | **1.801** | **2.126** |
 
-- **HBM KV 容量**：**3,587,508 tokens**（并发 6.84x，单卡 KV 显存 16.63 GiB，`block_size=128`）
+- **HBM KV 容量**：**3,452,930 tokens**（并发 6.59x，单卡 KV 显存 16.00 GiB，`block_size=128`；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
 - **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
 
@@ -120,11 +121,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `RENDERER_NUM_WORKERS` | 8 | 前端多线程 tokenization worker 数（长上下文高并发避免单线程排队） |
 | `BLOCK` | 128 | prefix cache 块粒度 |
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
-| `CUDAGRAPH_SIZES` | 34 桶 | 上游 27 桶 + 补 7 个 `6N`，防止 draft 退回 eager |
+| `CUDAGRAPH_MODE` | `FULL_AND_PIECEWISE` | `FULL` 用于 decode，`PIECEWISE`（Breakable）用于短/残余 prefill；回退纯 decode 可设 `FULL_DECODE_ONLY` |
+| `PREFILL_CUDAGRAPH_SIZES` | `16,32,64,128,144,192,256` | Breakable `PIECEWISE` prefill 捕获桶（覆盖单块残差 prefill，超桶回退 eager + SWA replay） |
+| `DECODE_CUDAGRAPH_REQ_SIZES` | `1..32` | `FULL_AND_PIECEWISE` 下的 32 个 decode 请求数桶 |
+| `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
-| `PASSTHRU_ENVS_STR` | 6 gate + AIV | 覆盖会整串替换；仅追加时请保留默认 6 个 gate 与 `HCCL_OP_EXPANSION_MODE=AIV` |
+| `PASSTHRU_ENVS_STR` | 6 gate + AIV + Breakable | 覆盖会整串替换；仅追加时请保留默认 6 个 gate、`HCCL_OP_EXPANSION_MODE=AIV` 与 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` |
 
 内置 `--enable-prompt-tokens-details`，在 API 响应中返回 `cached_tokens` / `created_cache_tokens`。
 
@@ -168,7 +172,7 @@ VLLM_ASCEND_V41_ENGRAM_WKV_TP         engram wkv 按输出维 TP 分片（每卡
 VLLM_ASCEND_V41_TP_SHARD_QLI          decode 阶段按请求 TP 分片计算 QLI 并 AllGather（需 QLI_NO_CANDIDATE=1）
 ```
 
-同时默认注入 `HCCL_OP_EXPANSION_MODE=AIV`（单机对称 8 卡、非确定性模式有效；开启 `HCCL_DETERMINISTIC=true` 时会被压掉）。
+同时默认注入 `HCCL_OP_EXPANSION_MODE=AIV`（单机对称 8 卡、非确定性模式有效；开启 `HCCL_DETERMINISTIC=true` 时会被压掉）与 `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（开启 Breakable ACLGraph，使 `FULL_AND_PIECEWISE` 下不走 `torch.compile` 拆分并保持长 prefill 的 SWA bounded replay 生效）。
 
 ---
 
@@ -193,7 +197,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-`series.conf` 包含 **5 个 `vllm-ascend` 补丁 + 1 个 `vllm` 侧补丁**：
+`series.conf` 包含 **6 个 `vllm-ascend` 补丁 + 1 个 `vllm` 侧补丁**：
 
 | 补丁 | 作用 |
 |---|---|
@@ -202,6 +206,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0004-model-opts.patch` | `engram/layer.py`（wkv TP 分片）、`indexer.py`（QLI）、`model.py`（wkv 镜像）、`token_dispatcher.py`（mask-range）、`rope_dsv4.py`（index_select） |
 | `0005-packed-cache-slot-mapping-scalar.patch` | `ops/triton/packed_cache_slot_mapping.py`：int32 + 移位/掩码规避 A2 标量 64 位软除法瓶颈 |
 | `0006-tp-shard-qli.patch` | `attention/dsa_v41.py` + `models/deepseek_v41/indexer.py`：TP8 下按请求分片执行 QLI V3 并 AllGather 同步 `selected` 索引 |
+| `0007-breakable-piecewise-swa-replay.patch` | `decoder_replay_layers.py` + `model.py` + `aclgraph_utils.py`：兼容 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` 与 `FULL_AND_PIECEWISE`，保持 SWA bounded replay 生效并在回放前同步刷新 Engram 缓冲区 |
 | `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 逃逸防护 |
 
 > 注：原 `0003-dsa-v1-o-proj-2d.patch` 已由上游 `#21782` 合入，在 `v0.34.0rc1` 中退役；原 `0101`（MRV2 抢占恢复修复）已由上游内置。

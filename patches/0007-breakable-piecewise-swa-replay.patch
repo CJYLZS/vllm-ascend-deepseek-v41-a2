@@ -1,0 +1,80 @@
+--- a/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py
++++ b/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py
+@@ -6,6 +6,7 @@
+ from typing import TYPE_CHECKING
+ 
+ import torch
++from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+ from vllm.config import CUDAGraphMode, VllmConfig
+ from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+ from vllm.forward_context import get_forward_context
+@@ -174,7 +175,10 @@
+         return None
+     if model.use_sequence_parallel or parallel.decode_context_parallel_size > 1 or parallel.use_ubatching:
+         reason = "SP, DCP and microbatching need a separate replay layout"
+-    elif config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
++    elif config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY) and not (
++        config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
++        and is_breakable_cudagraph_enabled(config.compilation_config)
++    ):
+         reason = "replay prefill requires eager execution; use NONE or FULL_DECODE_ONLY"
+     elif any(layer > cut for layer in model.config.engram_layer_ids):
+         reason = "an Engram layer follows the last KV source"
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -2192,17 +2192,28 @@
+         engram_valid_token_count=None,
+     ):
+         if engram_query_start_loc is not None:
+-            with self.model.captured_engram_inputs(
+-                input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
+-            ) as graph_inputs:
+-                return self.model(
+-                    input_ids,
+-                    positions,
+-                    intermediate_tensors,
+-                    inputs_embeds,
+-                    lookback_token_ids=lookback_token_ids,
+-                    **graph_inputs,
+-                )
++            cg_mode = get_forward_context().cudagraph_runtime_mode
++            if cg_mode == CUDAGraphMode.FULL:
++                with self.model.captured_engram_inputs(
++                    input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
++                ) as graph_inputs:
++                    return self.model(
++                        input_ids,
++                        positions,
++                        intermediate_tensors,
++                        inputs_embeds,
++                        lookback_token_ids=lookback_token_ids,
++                        **graph_inputs,
++                    )
++            graph_inputs = self.model.prepare_engram_graph_inputs(positions.shape[0])
++            return self.model(
++                input_ids,
++                positions,
++                intermediate_tensors,
++                inputs_embeds,
++                lookback_token_ids=lookback_token_ids,
++                **graph_inputs,
++            )
+         return self.model(
+             input_ids,
+             positions,
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -123,6 +123,13 @@
+         if super().needs_capture():
+             set_graph_params(self.capture_sizes)
+ 
++    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
++        if self.use_breakable_cg:
++            prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
++            if prepare_engram is not None:
++                prepare_engram()
++        return super().run_pw_graph(model, model_inputs)
++
+     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+         """Override run_fullgraph to update full graph params in run_fullgraph."""
+         num_tokens = desc.num_tokens

@@ -84,13 +84,17 @@ IMAGE="$IMAGE"; export IMAGE MODEL
 KV_CONF_DIR="${KV_CONF_DIR:-$LOG_DIR/kv}"   # 实例级 conf 目录，交给 kv_offload.sh
 source "$HERE/kv_offload.sh"
 
-# decode 桶表：上游 27 桶 + 补 7 个 6N（draft 一步吃 num_reqs×(1+SPEC_TOKENS) 个 token，
-# 缺 6N 时 ACL graph 补位会把 draft 打回 eager，实测每输出时延 +26%）。
+# ACLGraph 模式与桶表（默认 FULL_AND_PIECEWISE + 7 桶 prefill，配合 0007 + Breakable ACLGraph）：
+# - prefill 桶 [16..256] 覆盖单块残差 prefill（含 res=128 的 256-token 批），超桶或长 prefill 自动回退 eager + SWA bounded replay；
+# - decode 按并发请求数 1..32（对应 32 个 FULL 图与 32 个 DSpark 6N 草稿图）；
+# - 如需回退纯 decode 捕获并多留 ~135K KV tokens，可设 CUDAGRAPH_MODE=FULL_DECODE_ONLY。
+CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_AND_PIECEWISE}"
+PREFILL_CUDAGRAPH_SIZES="${PREFILL_CUDAGRAPH_SIZES:-16,32,64,128,144,192,256}"
+DECODE_CUDAGRAPH_REQ_SIZES="${DECODE_CUDAGRAPH_REQ_SIZES:-1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32}"
+# decode 兼容桶表（仅 CUDAGRAPH_MODE=FULL_DECODE_ONLY 等非 PIECEWISE 模式使用）：上游 27 桶 + 补 7 个 6N。
 CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES:-1,2,4,8,16,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192}"
 
-# 6 个开关，**全部是"静默失效"型**：不传服务照常起，只是白丢收益，日志不报错。
-# v0.34 起 MRV1 已移除，V1 专属的 6 个 VLLM_ASCEND_DSPARK_* 不再存在；0003 退役
-# 后 VLLM_ASCEND_V41_O_PROJ_2D 也已由上游 8a26fe80a 内置；新增 0006 TP8 QLI 分片。
+# 6 个 VLLM_ASCEND_* 开关（均在 import 期读取）+ HCCL AIV + VLLM_USE_BREAKABLE_CUDAGRAPH=1（vLLM 上游运行时分段图开关，与 0007/FULL_AND_PIECEWISE 配套）。
 PASSTHRU_ENVS_STR="${PASSTHRU_ENVS_STR:-\
 -e VLLM_ASCEND_V41_TRITON_SLOT_MAPPING=1 \
 -e VLLM_ASCEND_ROPE_INDEX_SELECT=1 \
@@ -98,7 +102,8 @@ PASSTHRU_ENVS_STR="${PASSTHRU_ENVS_STR:-\
 -e VLLM_ASCEND_V41_QLI_NO_CANDIDATE=1 \
 -e VLLM_ASCEND_V41_ENGRAM_WKV_TP=1 \
 -e VLLM_ASCEND_V41_TP_SHARD_QLI=1 \
--e HCCL_OP_EXPANSION_MODE=AIV}"
+-e HCCL_OP_EXPANSION_MODE=AIV \
+-e VLLM_USE_BREAKABLE_CUDAGRAPH=1}"
 
 # 最后一行的 HCCL_OP_EXPANSION_MODE=AIV 不是 VLLM_ASCEND_* gate，不受下面那道
 # "gate 必须在 envs.py 里有定义"的校验管（那道校验只抓 VLLM_ASCEND_..=1）。
@@ -406,7 +411,14 @@ export KV_OFFLOAD
 
 read -r -a PASSTHRU_ENVS <<< "$PASSTHRU_ENVS_STR"
 
-COMPILATION_JSON="{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[${CUDAGRAPH_SIZES}]}"
+case "$CUDAGRAPH_MODE" in
+  FULL_AND_PIECEWISE|PIECEWISE)
+    COMPILATION_JSON="{\"cudagraph_mode\":\"${CUDAGRAPH_MODE}\",\"prefill_cudagraph_capture_token_sizes\":[${PREFILL_CUDAGRAPH_SIZES}],\"decode_cudagraph_capture_request_sizes\":[${DECODE_CUDAGRAPH_REQ_SIZES}]}"
+    ;;
+  *)
+    COMPILATION_JSON="{\"cudagraph_mode\":\"${CUDAGRAPH_MODE}\",\"cudagraph_capture_sizes\":[${CUDAGRAPH_SIZES}]}"
+    ;;
+esac
 # shared expert 多流（MULTISTREAM_SHARED_EXPERT=1，默认开）：上游镜像自带实现
 # （shared_experts.py，commit e28308c15，在镜像基线 8fde6d4e3 祖先链上），
 # 我们只是打开配置项，不涉及任何补丁。实测 8K→1K 四档每步时延 −1.3~−4.6%，
