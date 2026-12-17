@@ -1,0 +1,692 @@
+--- a/vllm/renderers/deepseek_v4.py
++++ b/vllm/renderers/deepseek_v4.py
+@@ -116,5 +116,9 @@
+     def _apply_chat_template(self, *args, **kwargs):
+         image_order: list[int] = []
+         kwargs["image_order"] = image_order
++        # The online and offline renderers default to text for non-Mistral
++        # models. Re-encoding text loses the distinction between V4.1
++        # template controls and literal content, including tool results.
++        kwargs["tokenize"] = True
+         prompt_raw = self.get_tokenizer().apply_chat_template(*args, **kwargs)
+         return prompt_raw, image_order
+--- a/vllm/tokenizers/deepseek_v41.py
++++ b/vllm/tokenizers/deepseek_v41.py
+@@ -12,7 +12,11 @@
+ from .deepseek_v41_encoding import (
+     IMAGE_PLACEHOLDER,
+     REASONING_EFFORT_MAPPINGS,
++    _join_prompts,
++    _special,
++    _strip_input_spans,
+     encode_messages,
++    tokenize_prompt,
+ )
+ from .hf import HfTokenizer, get_cached_tokenizer
+ from .protocol import TokenizerLike
+@@ -36,7 +40,7 @@
+         content = original_message.get("content")
+         if isinstance(content, Iterator):
+             original_message["content"] = list(content)
+-        result.append(dict(copy.deepcopy(original_message)))
++        result.append(_strip_input_spans(dict(copy.deepcopy(original_message))))
+     image_idx = 0
+     for message in result:
+         image_indices = message["_image_indices"] = []
+@@ -62,7 +66,7 @@
+                     "image_pil",
+                     "image_embeds",
+                 ):
+-                    parts.append(IMAGE_PLACEHOLDER)
++                    parts.append(_special(IMAGE_PLACEHOLDER))
+                     image_indices.append(image_idx)
+                     image_idx += 1
+                 elif part_type == "tool_reference":
+@@ -75,7 +79,7 @@
+                         "DeepSeek V4.1 supports text and image content only; "
+                         f"got {part_type!r}"
+                     )
+-            message["content"] = "\n\n".join(parts)
++            message["content"] = _join_prompts(parts, "\n\n")
+ 
+     return result
+ 
+@@ -130,14 +134,24 @@
+                 add_generation_prompt=kwargs.get("add_generation_prompt", True),
+                 continue_final_message=kwargs.get("continue_final_message", False),
+             )
+-            if kwargs.get("tokenize", True):
+-                tokenizer_kwargs = {
+-                    key: kwargs[key]
+-                    for key in ("truncation", "max_length")
+-                    if key in kwargs
+-                }
+-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
+-            return prompt
++            if not kwargs.get("tokenize", True):
++                return str(prompt)
++
++            ids = tokenize_prompt(prompt, self)
++            limit = kwargs.get("max_length")
++            truncation = kwargs.get("truncation")
++            if truncation is None:
++                truncation = limit is not None
++            if truncation and truncation != "do_not_truncate":
++                if limit is None:
++                    limit = self.model_max_length
++                if limit is not None and len(ids) > limit:
++                    if limit < 0:
++                        raise ValueError("max_length must be non-negative")
++                    if limit and self.truncation_side == "left":
++                        return ids[-limit:]
++                    return ids[:limit]
++            return ids
+ 
+         def num_special_tokens_to_add(self) -> int:
+             return len(self.encode(""))
+--- a/vllm/tokenizers/deepseek_v41_encoding.py
++++ b/vllm/tokenizers/deepseek_v41_encoding.py
+@@ -14,7 +14,10 @@
+ 
+ import copy
+ import json
+-from typing import Any, Dict, List, Optional, Union
++import re
++from functools import lru_cache
++from string import Formatter
++from typing import Iterable, Tuple, Any, Dict, List, Optional, Union
+ 
+ bos_token: str = "<｜begin▁of▁sentence｜>"
+ eos_token: str = "<｜end▁of▁sentence｜>"
+@@ -40,7 +43,7 @@
+ system_msg_template: str = "{content}"
+ user_msg_template: str = "{content}"
+ latest_reminder_msg_template: str = "{content}"
+-assistant_msg_template: str = "{reasoning}{content}{tool_calls}" + eos_token
++assistant_msg_template: str = "{reasoning}{content}{tool_calls}{eos}"
+ assistant_msg_wo_eos_template: str = "{reasoning}{content}{tool_calls}"
+ thinking_template: str = "{reasoning_content}"
+ 
+@@ -51,6 +54,150 @@
+ tool_output_template: str = "<tool_result>{content}</tool_result>"
+ 
+ 
++# Control span handling adapted from deepseek-ai/DeepSeek-V4.1-Flash-1214,
++# encoding/encoding.py. Keep literal runs intact for BPE across field boundaries.
++class _Prompt(str):
++    """Keep template control-token boundaries without changing the prompt text."""
++
++    special_spans: Tuple[Tuple[int, int], ...]
++
++    def __new__(
++        cls,
++        text: str,
++        special_spans: Tuple[Tuple[int, int], ...] = (),
++    ) -> "_Prompt":
++        result = super().__new__(cls, text)
++        result.special_spans = special_spans
++        return result
++
++    def __add__(self, other: str) -> "_Prompt":
++        if not isinstance(other, str):
++            return NotImplemented
++        return _join_prompts([self, other])
++
++    def __radd__(self, other: str) -> "_Prompt":
++        if not isinstance(other, str):
++            return NotImplemented
++        return _join_prompts([other, self])
++
++
++def _join_prompts(parts: Iterable[str], separator: str = "") -> _Prompt:
++    texts: List[str] = []
++    spans: List[Tuple[int, int]] = []
++    offset = 0
++    for part in parts:
++        if texts:
++            offset += len(separator)
++        if isinstance(part, _Prompt):
++            spans.extend(
++                (start + offset, end + offset) for start, end in part.special_spans
++            )
++        texts.append(part)
++        offset += len(part)
++    return _Prompt(separator.join(texts), tuple(spans))
++
++
++def _special(text: str) -> _Prompt:
++    return _Prompt(text, ((0, len(text)),) if text else ())
++
++
++def _format_prompt(template: str, **values: object) -> _Prompt:
++    parts: List[str] = []
++    for literal, field, format_spec, conversion in Formatter().parse(template):
++        parts.append(literal)
++        if field is not None:
++            assert not format_spec and conversion is None
++            value = values[field]
++            parts.append(value if isinstance(value, _Prompt) else format(value, ""))
++    return _join_prompts(parts)
++
++
++_GROUNDING_TOKENS = (
++    "<｜/polygon｜>",
++    "<｜polygon｜>",
++    "<｜/point｜>",
++    "<｜point｜>",
++    "<｜/box｜>",
++    "<｜box｜>",
++    "<｜/ref｜>",
++    "<｜ref｜>",
++)
++_GROUNDING_PATTERN = re.compile(
++    "|".join(re.escape(token) for token in _GROUNDING_TOKENS)
++)
++
++
++def _assistant_content(text: str) -> _Prompt:
++    # These eight grounding markers can be generated and passed back by the assistant.
++    spans = list(text.special_spans) if isinstance(text, _Prompt) else []
++    spans.extend(match.span() for match in _GROUNDING_PATTERN.finditer(text))
++    return _Prompt(text, tuple(sorted(spans)))
++
++
++def _strip_input_spans(value: Any) -> Any:
++    """Discard caller-supplied control annotations in already-copied message data."""
++    if isinstance(value, _Prompt):
++        return str(value)
++    if isinstance(value, dict):
++        for key, item in value.items():
++            value[key] = _strip_input_spans(item)
++    elif isinstance(value, list):
++        for index, item in enumerate(value):
++            value[index] = _strip_input_spans(item)
++    return value
++
++
++@lru_cache(maxsize=2)
++def _literal_tokenizer(
++    backend: Any, _model_vocab_size: int, _added_token_count: int
++) -> Tuple[Any, Dict[str, int]]:
++    # Both counts are part of the cache key, so vocabulary additions invalidate the snapshot.
++    # Keep only two backend copies; do not attach caches to caller-owned tokenizer objects.
++    data = json.loads(backend.to_str())
++    special_ids = {token["content"]: token["id"] for token in data["added_tokens"]}
++    data["added_tokens"] = []
++    # HF batch encoding can leave these enabled. Never pad/truncate individual slices.
++    data["padding"] = None
++    data["truncation"] = None
++    return type(backend).from_str(json.dumps(data, ensure_ascii=False)), special_ids
++
++
++def tokenize_prompt(prompt: str, tokenizer: Any) -> List[int]:
++    """Tokenize an intact encode_messages/encode_case result with a fast tokenizer.
++
++    Template markers retain their IDs; same-named text in user input and tool results
++    is encoded as ordinary text. Converting or serializing the prompt to a plain str
++    loses these boundaries and is rejected. The tokenizer is not modified.
++    """
++    if not isinstance(prompt, _Prompt):
++        raise TypeError("Use the intact prompt returned by encode_messages()")
++    backend = getattr(tokenizer, "backend_tokenizer", None)
++    if backend is None:
++        raise TypeError("tokenize_prompt requires a Hugging Face fast tokenizer")
++    # Including added tokens in get_vocab_size merges the entire vocabulary on every call.
++    # Model size and the small added-token table provide the same invalidation without that scan.
++    plain, special_ids = _literal_tokenizer(
++        backend,
++        backend.get_vocab_size(with_added_tokens=False),
++        len(backend.get_added_tokens_decoder()),
++    )
++    token_ids: List[int] = []
++    cursor = 0
++    for start, end in prompt.special_spans:
++        if start > cursor:
++            token_ids.extend(
++                plain.encode(prompt[cursor:start], add_special_tokens=False).ids
++            )
++        token = prompt[start:end]
++        if token not in special_ids:
++            raise ValueError(f"Tokenizer does not define control token {token!r}")
++        token_ids.append(special_ids[token])
++        cursor = end
++    if cursor < len(prompt):
++        token_ids.extend(plain.encode(prompt[cursor:], add_special_tokens=False).ids)
++    return token_ids
++
++
+ def to_json(value: Any) -> str:
+     """Serialize a value to JSON string."""
+     try:
+@@ -255,14 +402,15 @@
+     """Render tool schemas into the V4.1 system prompt format."""
+     tools_json = [to_json(t) for t in tools]
+ 
+-    return TOOLS_TEMPLATE.format(
++    return _format_prompt(
++        TOOLS_TEMPLATE,
+         tool_schemas="\n".join(tools_json),
+-        dsml_token=dsml_token,
++        dsml_token=_special(dsml_token),
+         tc_block_name=tool_calls_block_name,
+         tool_call_tag_name=tool_call_tag_name,
+         tool_parameter_tag_name=tool_parameter_tag_name,
+-        thinking_start_token=thinking_start_token,
+-        thinking_end_token=thinking_end_token,
++        thinking_start_token=_special(thinking_start_token),
++        thinking_end_token=_special(thinking_end_token),
+     )
+ 
+ 
+@@ -290,16 +438,17 @@
+ 
+     for k, v in arguments.items():
+         P_dsml_strs.append(
+-            p_dsml_template.format(
+-                dsml_token=dsml_token,
++            _format_prompt(
++                p_dsml_template,
++                dsml_token=_special(dsml_token),
+                 tool_parameter_tag_name=tool_parameter_tag_name,
+-                key=k,
++                key=_assistant_content(str(k)),
+                 is_str="true" if isinstance(v, str) else "false",
+-                value=v if isinstance(v, str) else to_json(v),
++                value=_assistant_content(v if isinstance(v, str) else to_json(v)),
+             )
+         )
+ 
+-    return "\n".join(P_dsml_strs)
++    return _join_prompts(P_dsml_strs, "\n")
+ 
+ 
+ def find_last_user_index(messages: List[Dict[str, Any]]) -> int:
+@@ -375,7 +524,7 @@
+     )
+     # System token leads the conversation when there is a reasoning effort prompt
+     # or the first message is a system message.
+-    prompt = (
++    prompt = _special(
+         SYSTEM_SP_TOKEN
+         if index == 0 and (reasoning_effort_prompt or role == "system")
+         else ""
+@@ -385,8 +534,8 @@
+     if role == "system":
+         if index > 0:
+             # Mid-conversation system message
+-            prompt += SYSTEM_SP_TOKEN
+-        prompt += system_msg_template.format(content=content or "")
++            prompt += _special(SYSTEM_SP_TOKEN)
++        prompt += _format_prompt(system_msg_template, content=content or "")
+         if tools:
+             prompt += "\n\n" + render_tools(tools)
+         if response_format:
+@@ -395,10 +544,10 @@
+             )
+ 
+     elif role == "developer":
+-        assert content, f"Invalid message for role `{role}`: {msg}"
+-
+-        content_developer = USER_SP_TOKEN
+-        content_developer += content
++        # Allow tools-only / empty developer messages (CJYLZS old patch behavior).
++        content_developer = _special(USER_SP_TOKEN)
++        if content:
++            content_developer += content
+ 
+         if tools:
+             content_developer += "\n\n" + render_tools(tools)
+@@ -407,10 +556,10 @@
+                 schema=to_json(response_format)
+             )
+ 
+-        prompt += user_msg_template.format(content=content_developer)
++        prompt += _format_prompt(user_msg_template, content=content_developer)
+ 
+     elif role == "user":
+-        prompt += USER_SP_TOKEN
++        prompt += _special(USER_SP_TOKEN)
+ 
+         # Handle content blocks (tool results mixed with text)
+         content_blocks = msg.get("content_blocks")
+@@ -429,17 +578,19 @@
+                                 text_parts.append(b.get("text", ""))
+                             else:
+                                 text_parts.append(f"[Unsupported {b.get('type')}]")
+-                        tool_content = "\n\n".join(text_parts)
+-                    parts.append(tool_output_template.format(content=tool_content))
++                        tool_content = _join_prompts(text_parts, "\n\n")
++                    parts.append(
++                        _format_prompt(tool_output_template, content=tool_content)
++                    )
+                 else:
+                     parts.append(f"[Unsupported {block_type}]")
+-            prompt += "\n\n".join(parts)
++            prompt += _join_prompts(parts, "\n\n")
+         else:
+             prompt += content or ""
+ 
+     elif role == "latest_reminder":
+-        prompt += LATEST_REMINDER_SP_TOKEN + latest_reminder_msg_template.format(
+-            content=content
++        prompt += _special(LATEST_REMINDER_SP_TOKEN) + _format_prompt(
++            latest_reminder_msg_template, content=content
+         )
+ 
+     elif role == "tool":
+@@ -453,31 +604,33 @@
+ 
+         if tool_calls:
+             tc_list = [
+-                tool_call_template.format(
+-                    dsml_token=dsml_token,
++                _format_prompt(
++                    tool_call_template,
++                    dsml_token=_special(dsml_token),
+                     tool_call_tag_name=tool_call_tag_name,
+                     name=tc.get("name"),
+                     arguments=encode_arguments_to_dsml(tc),
+                 )
+                 for tc in tool_calls
+             ]
+-            tc_content += "\n\n" + tool_calls_template.format(
+-                dsml_token=dsml_token,
+-                tool_calls="\n".join(tc_list),
++            tc_content += "\n\n" + _format_prompt(
++                tool_calls_template,
++                dsml_token=_special(dsml_token),
++                tool_calls=_join_prompts(tc_list, "\n"),
+                 tc_block_name=tool_calls_block_name,
+             )
+ 
+-        summary_content = content or ""
+-        rc = reasoning_content or ""
++        summary_content = _assistant_content(content or "")
++        rc = _assistant_content(reasoning_content or "")
+ 
+         # Check if previous message has a task - if so, this is a task output (no thinking)
+         prev_has_task = index - 1 >= 0 and messages[index - 1].get("task") is not None
+ 
+         if thinking_mode == "thinking" and not prev_has_task:
+             if not drop_thinking or index > last_user_idx:
+-                thinking_part = (
+-                    thinking_template.format(reasoning_content=rc) + thinking_end_token
+-                )
++                thinking_part = _format_prompt(
++                    thinking_template, reasoning_content=rc
++                ) + _special(thinking_end_token)
+                 if (
+                     is_last
+                     and continue_final_message
+@@ -490,13 +643,16 @@
+                 thinking_part = ""
+ 
+         if wo_eos:
+-            prompt += assistant_msg_wo_eos_template.format(
++            prompt += _format_prompt(
++                assistant_msg_wo_eos_template,
+                 reasoning=thinking_part,
+                 content=summary_content,
+                 tool_calls=tc_content,
+             )
+         else:
+-            prompt += assistant_msg_template.format(
++            prompt += _format_prompt(
++                assistant_msg_template,
++                eos=_special(eos_token),
+                 reasoning=thinking_part,
+                 content=summary_content,
+                 tool_calls=tc_content,
+@@ -525,16 +681,16 @@
+ 
+         if task != "action":
+             # Non-action tasks: append task sp token directly after the message
+-            prompt += task_sp_token
++            prompt += _special(task_sp_token)
+         else:
+             # Action task: append Assistant + thinking token + action sp token
+-            prompt += ASSISTANT_SP_TOKEN
+-            prompt += (
++            prompt += _special(ASSISTANT_SP_TOKEN)
++            prompt += _special(
+                 thinking_end_token
+                 if thinking_mode != "thinking"
+                 else thinking_start_token
+             )
+-            prompt += task_sp_token
++            prompt += _special(task_sp_token)
+ 
+     elif (
+         messages[index].get("role") in ["user", "developer"]
+@@ -544,13 +700,13 @@
+     ):
+         # Normal generation: append Assistant + thinking token
+         # (mid-conversation system messages also trigger the assistant header)
+-        prompt += ASSISTANT_SP_TOKEN
++        prompt += _special(ASSISTANT_SP_TOKEN)
+         if not drop_thinking and thinking_mode == "thinking":
+-            prompt += thinking_start_token
++            prompt += _special(thinking_start_token)
+         elif drop_thinking and thinking_mode == "thinking" and index >= last_user_idx:
+-            prompt += thinking_start_token
++            prompt += _special(thinking_start_token)
+         else:
+-            prompt += thinking_end_token
++            prompt += _special(thinking_end_token)
+ 
+     return prompt
+ 
+@@ -607,7 +763,7 @@
+ 
+     full_messages = context + messages
+ 
+-    prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
++    prompt = _special(bos_token if add_default_bos_token and len(context) == 0 else "")
+ 
+     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
+     effective_drop_thinking = drop_thinking
+@@ -622,16 +778,19 @@
+         num_to_render = len(messages)
+         context_len = len(context)
+ 
++    parts = [prompt]
+     for idx in range(num_to_render):
+-        prompt += render_message(
+-            idx + context_len,
+-            full_messages,
+-            thinking_mode=thinking_mode,
+-            drop_thinking=effective_drop_thinking,
+-            reasoning_effort=reasoning_effort,
+-            image_order=image_order,
+-            add_generation_prompt=add_generation_prompt,
+-            continue_final_message=continue_final_message,
++        parts.append(
++            render_message(
++                idx + context_len,
++                full_messages,
++                thinking_mode=thinking_mode,
++                drop_thinking=effective_drop_thinking,
++                reasoning_effort=reasoning_effort,
++                image_order=image_order,
++                add_generation_prompt=add_generation_prompt,
++                continue_final_message=continue_final_message,
++            )
+         )
+ 
+-    return prompt
++    return _join_prompts(parts)
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -82,6 +82,8 @@
+ 
+ logger = init_logger(__name__)
+ 
++REQUEST_DEFERRAL_LOG_INTERVAL_S = 30
++
+ 
+ class Scheduler(SchedulerInterface):
+     def __init__(
+@@ -1073,9 +1075,9 @@
+             # Async loads started this step: newer than any block-holder.
+             step_started_kv_loads: list[Request] = []
+ 
+-            def skip_request(from_queue: RequestQueue) -> None:
++            def skip_request(from_queue: RequestQueue, reason: str) -> None:
+                 request_to_skip = from_queue.pop_request()
+-                self.deferred_waiting.add(request_to_skip)
++                self._record_deferred_waiting(request_to_skip, reason)
+                 holds_blocks = self._holds_kv_blocks(request_to_skip)
+                 if holds_blocks and from_queue is not self.kv_holding_waiting:
+                     step_started_kv_loads.append(request_to_skip)
+@@ -1117,14 +1119,14 @@
+ 
+                 ready_to_schedule = self._handle_blocked_waiting_request(request)
+                 if not ready_to_schedule:
+-                    skip_request(request_queue)
++                    skip_request(request_queue, request.status.name.lower())
+                     continue
+ 
+                 if request.num_stale_output_tokens and not request.drop_stale_output:
+                     # Deliverable stale output still in flight: resuming now
+                     # could resample a position that output later delivers.
+                     # It drains within the pipeline depth.
+-                    skip_request(request_queue)
++                    skip_request(request_queue, "stale_output_inflight")
+                     continue
+ 
+                 # Check that adding the request still respects the max_loras constraint.
+@@ -1137,7 +1139,7 @@
+                     )
+                 ):
+                     # Scheduling would exceed max_loras, skip.
+-                    skip_request(request_queue)
++                    skip_request(request_queue, "lora_limit")
+                     continue
+ 
+                 num_external_computed_tokens = 0
+@@ -1186,7 +1188,7 @@
+                             # The request cannot be scheduled because
+                             # the KVConnector couldn't determine
+                             # the number of matched tokens.
+-                            skip_request(request_queue)
++                            skip_request(request_queue, "kv_lookup_pending")
+                             continue
+ 
+                         if self.prefix_replay_tokens and not (
+@@ -1284,7 +1286,7 @@
+                             0, num_computed_tokens - self.prefix_replay_tokens
+                         )
+                     if self._ec_transfer_pending(request, ec_computed_tokens):
+-                        skip_request(request_queue)
++                        skip_request(request_queue, "encoder_cache_transfer_pending")
+                         continue
+ 
+                     # Track first scheduled prefill, not post-preemption repeat prefills
+@@ -1308,7 +1310,7 @@
+                     num_computed_tokens = request.num_computed_tokens
+ 
+                     if self._ec_transfer_pending(request, num_computed_tokens):
+-                        skip_request(request_queue)
++                        skip_request(request_queue, "encoder_cache_transfer_pending")
+                         continue
+ 
+                 encoder_inputs_to_schedule = None
+@@ -1456,7 +1458,7 @@
+                     if num_new_tokens == 0:
+                         # The request cannot be scheduled. Requeue it so it does
+                         # not stall the requests behind it.
+-                        skip_request(request_queue)
++                        skip_request(request_queue, "no_schedulable_tokens")
+                         continue
+ 
+                 # During async KV load, no forward pass is run yet.
+@@ -1603,10 +1605,12 @@
+                         )
+                     self._reserve_parked(request)
+                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+-                    skip_request(request_queue)
++                    skip_request(request_queue, "waiting_for_remote_kvs")
+                     continue
+ 
+                 request = request_queue.pop_request()
++                if request in self.deferred_waiting:
++                    request._qc_deferred_log_state = None
+                 self.deferred_waiting.discard(request)
+                 self.running.append(request)
+                 if num_external_computed_tokens > 0:
+@@ -2773,9 +2777,27 @@
+             or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+         )
+ 
++    def _record_deferred_waiting(self, request: Request, reason: str) -> None:
++        self.deferred_waiting.add(request)
++        now = time.monotonic()
++        previous = getattr(request, "_qc_deferred_log_state", None)
++        if previous is not None and now - previous < REQUEST_DEFERRAL_LOG_INTERVAL_S:
++            return
++        request._qc_deferred_log_state = now
++        logger.info(
++            "Request deferred: request_id=%s reason=%s status=%s "
++            "prompt_tokens=%d computed_tokens=%d multimodal_inputs=%d",
++            request.request_id,
++            reason,
++            request.status.name,
++            request.num_prompt_tokens,
++            request.num_computed_tokens,
++            len(request.mm_features or ()),
++        )
++
+     def _enqueue_waiting_request(self, request: Request) -> None:
+         if self._is_blocked_waiting_status(request.status):
+-            self.deferred_waiting.add(request)
++            self._record_deferred_waiting(request, request.status.name.lower())
+         if self._holds_kv_blocks(request):
+             self.kv_holding_waiting.add_request(request)
+         elif (
+--- a/vllm/v1/worker/gpu/sample/thinking_budget.py
++++ b/vllm/v1/worker/gpu/sample/thinking_budget.py
+@@ -229,7 +229,7 @@
+                     )
+                     start_match = start_match & (actual == expected)
+                 if start_match:
+-                    last_start = i
++                    last_start = i.to(tl.int32)
+ 
+             if i + NATURAL_END_LEN <= total_len:
+                 end_match = True
+@@ -240,7 +240,7 @@
+                     )
+                     end_match = end_match & (actual == expected)
+                 if end_match:
+-                    last_end = i
++                    last_end = i.to(tl.int32)
+ 
+     tl.store(cached_last_start_ptr + req_state_idx, last_start)
+     tl.store(cached_last_end_ptr + req_state_idx, last_end)
+@@ -302,7 +302,7 @@
+             )
+             start_match = start_match & (actual == expected)
+         if start_match:
+-            last_start = i
++            last_start = i.to(tl.int32)
+ 
+     end_lo = total_len - NATURAL_END_LEN + 1
+     if end_lo < 0:
+@@ -322,7 +322,7 @@
+             )
+             end_match = end_match & (actual == expected)
+         if end_match:
+-            last_end = i
++            last_end = i.to(tl.int32)
+ 
+     if last_start < 0 or last_start <= last_end:
+         return
+@@ -339,7 +339,7 @@
+     end_prefix_len = 0
+     max_prefix_len = END_LEN - 1
+     if effective_len < max_prefix_len:
+-        max_prefix_len = effective_len
++        max_prefix_len = effective_len.to(tl.int32)
+ 
+     for prefix_len in tl.static_range(1, END_LEN):
+         if prefix_len <= max_prefix_len:
