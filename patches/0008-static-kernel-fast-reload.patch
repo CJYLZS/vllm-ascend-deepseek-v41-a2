@@ -1,22 +1,26 @@
+diff --git a/vllm_ascend/compilation/static_kernel.py b/vllm_ascend/compilation/static_kernel.py
+index 9d24bbd..e6cceda 100644
 --- a/vllm_ascend/compilation/static_kernel.py
 +++ b/vllm_ascend/compilation/static_kernel.py
-@@ -2,10 +2,15 @@
+@@ -2,10 +2,17 @@
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
  
  import atexit
++import fcntl
 +import hashlib
 +import json
  import logging
  import os
 +import shutil
  import signal
++import sys
 +import time
  from collections.abc import Callable
 +from pathlib import Path
  
  import torch
  from vllm import envs
-@@ -13,7 +18,7 @@
+@@ -13,7 +20,7 @@ from vllm.config import VllmConfig
  from vllm.config.compilation import CUDAGraphMode
  from vllm.distributed.parallel_state import get_node_count
  
@@ -25,10 +29,554 @@
  
  logger = logging.getLogger(__name__)
  
-@@ -67,7 +72,154 @@
+@@ -49,6 +56,8 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
+         atexit.unregister(npugraph_ex._finalize)
+         if not static_kernel._use_process_isolation:
+             raise RuntimeError("Capture-time static kernels require isolated installation support")
++        _install_opc_compile_jobs_override(static_kernel)
++        _install_per_op_cache_hook(static_kernel)
+ 
+     if "LOCAL_WORLD_SIZE" not in os.environ:
+         parallel_config = vllm_config.parallel_config
+@@ -67,7 +76,689 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
      _set_static_kernel_blacklist(list(STATIC_KERNEL_BLACKLIST))
  
  
++_opc_jobs_patched = False
++_op_cache_patched = False
++_orig_merge_and_compile_install = None
++_DEFAULT_STATIC_KERNEL_JOBS = 96
++_OP_CACHE_PKG_NAME = "static_kernel_opcache"
++
++
++_OPC_SUBREAPER_CODE = """
++import ctypes, os, signal, subprocess, sys
++ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
++p = subprocess.Popen(sys.argv[1:])
++def _fwd(signum, _frame):
++    try:
++        p.send_signal(signum)
++    except OSError:
++        pass
++for _sig in (signal.SIGTERM, signal.SIGINT):
++    signal.signal(_sig, _fwd)
++rc = 1
++p_exited = False
++while not p_exited:
++    try:
++        pid, status = os.waitpid(-1, 0)
++        if pid == p.pid:
++            rc = os.waitstatus_to_exitcode(status)
++            p_exited = True
++    except ChildProcessError:
++        break
++while True:
++    try:
++        pid, _ = os.waitpid(-1, os.WNOHANG)
++        if pid == 0:
++            break
++    except ChildProcessError:
++        break
++sys.exit(rc)
++""".strip()
++
++
++class _SubprocessProxy:
++    """Proxy sk_mod.subprocess to run op_compiler inside a PR_SET_CHILD_SUBREAPER wrapper."""
++
++    def __init__(self, real_subprocess):
++        self._real = real_subprocess
++
++    def __getattr__(self, name: str):
++        return getattr(self._real, name)
++
++    def run(self, cmd, *args, **kwargs):
++        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == "op_compiler":
++            cmd = [sys.executable, "-c", _OPC_SUBREAPER_CODE, *cmd]
++        return self._real.run(cmd, *args, **kwargs)
++
++
++def _install_opc_compile_jobs_override(sk_mod) -> None:
++    """Clamp op_compiler -j via VLLM_ASCEND_STATIC_KERNEL_JOBS (default 96) and reap zombies."""
++    global _opc_jobs_patched
++    if _opc_jobs_patched:
++        return
++    orig_compute = sk_mod._compute_opc_compile_jobs
++
++    def _clamped_compute_opc_compile_jobs() -> str:
++        raw = os.environ.get("VLLM_ASCEND_STATIC_KERNEL_JOBS", str(_DEFAULT_STATIC_KERNEL_JOBS)).strip()
++        try:
++            req = int(raw)
++        except ValueError:
++            logger.warning("Invalid VLLM_ASCEND_STATIC_KERNEL_JOBS=%r, using upstream default", raw)
++            return orig_compute()
++        if req < 1:
++            return orig_compute()
++        max_cpus = os.cpu_count() or 1
++        return str(min(req, max_cpus))
++
++    sk_mod._compute_opc_compile_jobs = _clamped_compute_opc_compile_jobs
++    if not isinstance(sk_mod.subprocess, _SubprocessProxy):
++        sk_mod.subprocess = _SubprocessProxy(sk_mod.subprocess)
++    _opc_jobs_patched = True
++    logger.info(
++        "[static_kernel] Patched op_compiler concurrency limit: VLLM_ASCEND_STATIC_KERNEL_JOBS=%s (with PR_SET_CHILD_SUBREAPER)",
++        _clamped_compute_opc_compile_jobs(),
++    )
++
++
++def _is_op_cache_enabled() -> bool:
++    return os.environ.get("VLLM_ASCEND_STATIC_KERNEL_OP_CACHE", "1") != "0" and not envs.VLLM_DISABLE_COMPILE_CACHE
++
++
++def _get_op_cache_root(sk_mod, result_root: Path, config) -> Path:
++    import torch_npu
++
++    base = Path(
++        os.environ.get(
++            "VLLM_ASCEND_STATIC_KERNEL_OP_CACHE_DIR",
++            str(result_root.parent / "static_kernel_op_cache"),
++        )
++    )
++    cann_ver = torch_npu.npu.utils.get_cann_version().replace(" ", "-")
++    dev_name = torch_npu.npu.get_device_name().replace(" ", "-")
++    det = 1 if torch.are_deterministic_algorithms_enabled() else 0
++    det_lvl = int(torch_npu.npu._get_deterministic_level())
++    enable_sk = bool(config and config.get("super_kernel_optimize", config.get("_super_kernel_optimize", False)))
++    sk_str = sk_mod._get_super_kernel_config_str(config) or "False"
++    sk_tag = hashlib.sha256(sk_str.encode("utf-8")).hexdigest()[:12]
++    return base / f"CANN-{cann_ver}_{dev_name}_det{det}_{det_lvl}_sk{int(enable_sk)}_{sk_tag}"
++
++
++def _link_or_copy(src: Path, dst: Path) -> None:
++    if dst.exists():
++        return
++    dst.parent.mkdir(parents=True, exist_ok=True)
++    tmp_dst = dst.with_name(f".tmp_{os.getpid()}_{dst.name}")
++    try:
++        os.link(src, tmp_dst)
++    except OSError:
++        shutil.copy2(src, tmp_dst)
++    tmp_dst.replace(dst)
++
++
++def _merge_binary_info_entry(full_info: dict, op_type: str, op_meta: dict, one_obj: dict) -> None:
++    """Merge one compiled kernel entry using CANN install.py _update_full_info semantics."""
++    if op_type not in full_info:
++        entry = {
++            "simplifiedKeyMode": op_meta.get("simplifiedKeyMode", 0),
++            "staticList": [one_obj],
++        }
++        if "valueDependIndex" in op_meta:
++            entry["valueDependIndex"] = op_meta["valueDependIndex"]
++        full_info[op_type] = entry
++        return
++
++    cur = full_info[op_type]
++    if "valueDependIndex" in op_meta:
++        cur["valueDependIndex"] = op_meta["valueDependIndex"]
++    elif "valueDependIndex" in cur:
++        cur.pop("valueDependIndex", None)
++    if "simplifiedKeyMode" in op_meta:
++        cur["simplifiedKeyMode"] = op_meta["simplifiedKeyMode"]
++    elif "simplifiedKeyMode" in cur:
++        cur.pop("simplifiedKeyMode", None)
++
++    sk_plat = one_obj["simplifiedKeyWithPlatform"]
++    static_list = cur.setdefault("staticList", [])
++    for idx, existing in enumerate(static_list):
++        if existing.get("simplifiedKeyWithPlatform") == sk_plat:
++            static_list[idx] = one_obj
++            return
++    static_list.append(one_obj)
++
++
++def _ensure_load_priority(config_ini: Path, pkg_name: str) -> None:
++    if config_ini.is_file():
++        raw = config_ini.read_text(encoding="utf-8").strip()
++        prefix, _, val = raw.partition("=")
++        pkgs = [p.strip() for p in val.split(",") if p.strip()] if prefix == "load_priority" else []
++    else:
++        pkgs = []
++    if pkg_name not in pkgs:
++        pkgs.append(pkg_name)
++    # CANN install.py appends ",<pkg>" without a leading newline, so omit trailing newline.
++    tmp_ini = config_ini.with_name(f".tmp_{os.getpid()}_config.ini")
++    tmp_ini.write_text(f"load_priority={','.join(pkgs)}", encoding="utf-8")
++    tmp_ini.replace(config_ini)
++
++
++def _materialize_op_cache_hits(sk_mod, hits: list[tuple[str, Path, dict]]) -> None:
++    if not hits:
++        return
++    install_path = sk_mod._get_or_create_install_path()
++    ai_core_dir = install_path / "static_kernel" / "ai_core"
++    lock_dir = ai_core_dir / "config"
++    lock_dir.mkdir(parents=True, exist_ok=True)
++    lock_file = lock_dir / "static_kernel.lock"
++
++    with lock_file.open("a+", encoding="utf-8") as lf:
++        fcntl.flock(lf, fcntl.LOCK_EX)
++        try:
++            pkg_dir = ai_core_dir / _OP_CACHE_PKG_NAME
++            by_soc_info: dict[str, tuple[Path, dict]] = {}
++
++            for _op_key, entry_dir, meta in hits:
++                soc_short = meta["soc_short"]
++                op_type = meta["op_type"]
++                op_meta = meta.get("op_meta", {})
++                files_dir = entry_dir / "files"
++
++                for fname in meta["files"]:
++                    _link_or_copy(files_dir / fname, pkg_dir / soc_short / op_type / fname)
++
++                if soc_short not in by_soc_info:
++                    dst_json = lock_dir / soc_short / "binary_info_config.json"
++                    dst_json.parent.mkdir(parents=True, exist_ok=True)
++                    loaded = json.loads(dst_json.read_text(encoding="utf-8")) if dst_json.is_file() else {}
++                    by_soc_info[soc_short] = (dst_json, loaded)
++                _, full_info = by_soc_info[soc_short]
++
++                for obj in meta["entries"]:
++                    patched_obj = dict(obj)
++                    orig_bin = Path(obj["binPath"]).name
++                    patched_obj["binPath"] = f"{_OP_CACHE_PKG_NAME}/{soc_short}/{op_type}/{orig_bin}"
++                    _merge_binary_info_entry(full_info, op_type, op_meta, patched_obj)
++
++                ver_src = entry_dir / "version.info"
++                ver_dst = ai_core_dir / "version.info"
++                if ver_src.is_file() and not ver_dst.is_file():
++                    shutil.copy2(ver_src, ver_dst)
++
++            for dst_json, full_info in by_soc_info.values():
++                tmp_json = dst_json.with_name(f".tmp_{os.getpid()}_binary_info_config.json")
++                tmp_json.write_text(
++                    json.dumps(full_info, indent=2, sort_keys=True, separators=(",", ":")),
++                    encoding="utf-8",
++                )
++                tmp_json.replace(dst_json)
++
++            _ensure_load_priority(ai_core_dir / "config.ini", _OP_CACHE_PKG_NAME)
++        finally:
++            fcntl.flock(lf, fcntl.LOCK_UN)
++
++
++def _import_gen_simplified_key():
++    candidates = []
++    toolkit_home = os.environ.get("ASCEND_TOOLKIT_HOME")
++    if toolkit_home:
++        candidates.append(Path(toolkit_home) / "python" / "site-packages" / "op_compile_tool")
++    candidates.append(Path("/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/op_compile_tool"))
++    for p in candidates:
++        if p.is_dir():
++            p_str = str(p)
++            if p_str not in sys.path:
++                sys.path.insert(0, p_str)
++            break
++    from static_compile.gen_binary_info_config import gen_simplified_key
++
++    return gen_simplified_key
++
++
++def _write_op_cache_skipped(op_cache_root: Path, op_key: str, reason: str) -> None:
++    entry_dir = op_cache_root / op_key[:2] / op_key
++    if (entry_dir / "status.json").is_file():
++        return
++    entry_dir.parent.mkdir(parents=True, exist_ok=True)
++    tmp_dir = entry_dir.with_name(f".tmp_{op_key}_{os.getpid()}")
++    shutil.rmtree(tmp_dir, ignore_errors=True)
++    tmp_dir.mkdir(parents=True, exist_ok=True)
++    try:
++        (tmp_dir / "status.json").write_text(
++            json.dumps({"status": "skipped", "reason": reason}, sort_keys=True),
++            encoding="utf-8",
++        )
++        try:
++            tmp_dir.rename(entry_dir)
++            tmp_dir = None
++        except OSError:
++            pass
++    finally:
++        if tmp_dir is not None and tmp_dir.exists():
++            shutil.rmtree(tmp_dir, ignore_errors=True)
++
++
++def _harvest_compiled_misses(
++    op_cache_root: Path,
++    ai_core_dir: Path,
++    misses: list[tuple[str, Path]],
++    new_pkg_names: set[str],
++    enable_sk: bool,
++) -> tuple[int, int]:
++    if not misses:
++        return 0, 0
++    gen_simplified_key = _import_gen_simplified_key()
++
++    # Build (op_type, simplifiedKey) -> (soc_short, op_meta, one_obj, pkg_dir) from newly installed packages.
++    lookup: dict[tuple[str, str], tuple[str, dict, dict, Path]] = {}
++    soc_shorts: set[str] = set()
++    for pkg_name in sorted(new_pkg_names):
++        pkg_dir = ai_core_dir / pkg_name
++        cfg_dir = pkg_dir / "config"
++        if not cfg_dir.is_dir():
++            continue
++        for soc_dir in cfg_dir.iterdir():
++            bic_path = soc_dir / "binary_info_config.json"
++            if not soc_dir.is_dir() or not bic_path.is_file():
++                continue
++            soc_short = soc_dir.name
++            soc_shorts.add(soc_short)
++            bic = json.loads(bic_path.read_text(encoding="utf-8"))
++            for op_type, desc in bic.items():
++                op_meta = {k: desc[k] for k in ("simplifiedKeyMode", "valueDependIndex") if k in desc}
++                for obj in desc.get("staticList", []):
++                    lookup[(op_type, obj["simplifiedKey"])] = (soc_short, op_meta, obj, pkg_dir)
++
++    ver_info = ai_core_dir / "version.info"
++    harvested = 0
++    skipped = 0
++    for op_key, jf in misses:
++        entry_dir = op_cache_root / op_key[:2] / op_key
++        if (entry_dir / "status.json").is_file():
++            continue
++        js = json.loads(jf.read_text(encoding="utf-8"))
++        op_type = js.get("op_type")
++        matched = None
++        for soc_short in soc_shorts:
++            sk, _ = gen_simplified_key(str(jf), enable_sk, soc_short)
++            matched = lookup.get((op_type, sk))
++            if matched is not None:
++                break
++
++        if matched is None:
++            _write_op_cache_skipped(op_cache_root, op_key, "not_in_binary_info_config")
++            skipped += 1
++            continue
++
++        soc_short, op_meta, obj, pkg_dir = matched
++        rel_bin = Path(obj["binPath"])
++        # binPath is "<pkg_name>/<soc_short>/<op_type>/<stem>.o"; strip leading <pkg_name>/
++        rel_inside = Path(*rel_bin.parts[1:]) if len(rel_bin.parts) > 1 and rel_bin.parts[0] == pkg_dir.name else rel_bin
++        src_o = pkg_dir / rel_inside
++        src_json = src_o.with_suffix(".json")
++        if not src_o.is_file():
++            _write_op_cache_skipped(op_cache_root, op_key, "missing_o_file")
++            skipped += 1
++            continue
++
++        files_to_save = [src_o.name]
++        entry_dir.parent.mkdir(parents=True, exist_ok=True)
++        tmp_dir = entry_dir.with_name(f".tmp_{op_key}_{os.getpid()}")
++        shutil.rmtree(tmp_dir, ignore_errors=True)
++        (tmp_dir / "files").mkdir(parents=True, exist_ok=True)
++        try:
++            shutil.copy2(src_o, tmp_dir / "files" / src_o.name)
++            if src_json.is_file():
++                shutil.copy2(src_json, tmp_dir / "files" / src_json.name)
++                files_to_save.append(src_json.name)
++            if ver_info.is_file():
++                shutil.copy2(ver_info, tmp_dir / "version.info")
++            meta = {
++                "status": "compiled",
++                "soc_short": soc_short,
++                "op_type": op_type,
++                "op_meta": op_meta,
++                "entries": [obj],
++                "files": files_to_save,
++            }
++            (tmp_dir / "status.json").write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
++            try:
++                tmp_dir.rename(entry_dir)
++                tmp_dir = None
++                harvested += 1
++            except OSError:
++                pass
++        finally:
++            if tmp_dir is not None and tmp_dir.exists():
++                shutil.rmtree(tmp_dir, ignore_errors=True)
++
++    return harvested, skipped
++
++
++def _op_cache_merge_and_compile_install(
++    sk_mod,
++    orig_fn,
++    gathered_json_dirs: list[Path],
++    result_root: Path,
++    rank,
++    config=None,
++    disable_static_kernel_compile_cache=None,
++    **kwargs,
++):
++    if disable_static_kernel_compile_cache or not _is_op_cache_enabled():
++        return orig_fn(
++            gathered_json_dirs,
++            result_root,
++            rank,
++            config=config,
++            disable_static_kernel_compile_cache=disable_static_kernel_compile_cache,
++            **kwargs,
++        )
++
++    gathered_opcompile_dir = sk_mod._merge_dump_json(gathered_json_dirs, result_root)
++    if gathered_opcompile_dir is None:
++        return
++
++    cache_file = sk_mod._get_cache_path(result_root)
++    key = sk_mod._get_static_kernel_cache_key(gathered_opcompile_dir, config)
++    if sk_mod._match_and_install_run_pkg(cache_file, key, rank) == sk_mod.RunPackageStatus.INSTALLED:
++        return
++
++    try:
++        t0 = time.monotonic()
++        op_cache_root = _get_op_cache_root(sk_mod, result_root, config)
++        enable_sk = bool(config and config.get("super_kernel_optimize", config.get("_super_kernel_optimize", False)))
++
++        hits: list[tuple[str, Path, dict]] = []
++        skipped_hits = 0
++        misses: list[tuple[str, Path]] = []
++        seen_keys: set[str] = set()
++        total_jsons = 0
++
++        for jf in sorted(gathered_opcompile_dir.glob("*.json")):
++            total_jsons += 1
++            op_key = sk_mod.get_op_hash(jf)
++            if op_key in seen_keys:
++                continue
++            seen_keys.add(op_key)
++
++            entry_dir = op_cache_root / op_key[:2] / op_key
++            status_path = entry_dir / "status.json"
++            if status_path.is_file():
++                try:
++                    meta = json.loads(status_path.read_text(encoding="utf-8"))
++                    st = meta.get("status")
++                    if st == "compiled" and all((entry_dir / "files" / fn).is_file() for fn in meta.get("files", [])):
++                        hits.append((op_key, entry_dir, meta))
++                        continue
++                    if st == "skipped":
++                        skipped_hits += 1
++                        continue
++                except Exception:
++                    pass
++
++            # bin_type=0 JSONs are pre-compiled static binaries skipped by op_compiler; cache skip directly.
++            try:
++                bt = json.loads(jf.read_text(encoding="utf-8")).get("bin_type")
++                if isinstance(bt, int) and not isinstance(bt, bool) and bt == 0:
++                    _write_op_cache_skipped(op_cache_root, op_key, "bin_type_0")
++                    skipped_hits += 1
++                    continue
++            except Exception:
++                pass
++
++            misses.append((op_key, jf))
++
++        _materialize_op_cache_hits(sk_mod, hits)
++
++        compile_s = 0.0
++        harvested = 0
++        skipped_new = 0
++        if misses:
++            miss_dir = result_root / f"{os.getpid()}_opcompile_misses"
++            miss_dir.mkdir(parents=True, exist_ok=True)
++            for _op_key, jf in misses:
++                shutil.copy2(jf, miss_dir / jf.name)
++
++            ai_core_dir = (
++                Path(sk_mod._current_install_path) / "static_kernel" / "ai_core"
++                if sk_mod._current_install_path is not None
++                else None
++            )
++            before_pkgs = (
++                {d.name for d in ai_core_dir.glob("static_kernel_*") if d.is_dir()}
++                if ai_core_dir is not None and ai_core_dir.is_dir()
++                else set()
++            )
++
++            t_comp = time.monotonic()
++            compile_result = sk_mod.static_compile(result_root, miss_dir, rank, config=config)
++            compile_s = time.monotonic() - t_comp
++            if not compile_result:
++                return
++
++            if len(hits) == 0 and skipped_hits == 0 and cache_file:
++                sk_mod._update_static_kernel_cache(cache_file, key, result_root, rank)
++
++            sk_mod._install_run_packages(result_root, rank)
++
++            if sk_mod._current_install_path is not None:
++                ai_core_dir = Path(sk_mod._current_install_path) / "static_kernel" / "ai_core"
++                after_pkgs = (
++                    {d.name for d in ai_core_dir.glob("static_kernel_*") if d.is_dir()}
++                    if ai_core_dir.is_dir()
++                    else set()
++                )
++                new_pkgs = after_pkgs - before_pkgs - {_OP_CACHE_PKG_NAME}
++                if new_pkgs:
++                    harvested, skipped_new = _harvest_compiled_misses(
++                        op_cache_root,
++                        ai_core_dir,
++                        misses,
++                        new_pkgs,
++                        enable_sk,
++                    )
++
++        total_s = time.monotonic() - t0
++        logger.info(
++            "[static_kernel op-cache] bucket=%s total=%d unique=%d hits=%d skipped=%d misses=%d harvested=%d skipped_new=%d compile_s=%.2fs total_s=%.2fs",
++            result_root.name,
++            total_jsons,
++            len(seen_keys),
++            len(hits),
++            skipped_hits,
++            len(misses),
++            harvested,
++            skipped_new,
++            compile_s,
++            total_s,
++        )
++    except Exception as e:
++        logger.warning("[static_kernel op-cache] Failed (%s), falling back to full static_compile", e)
++        if not sk_mod.static_compile(result_root, gathered_opcompile_dir, rank, config=config):
++            return
++        if cache_file:
++            sk_mod._update_static_kernel_cache(cache_file, key, result_root, rank)
++        sk_mod._install_run_packages(result_root, rank)
++
++
++def _install_per_op_cache_hook(sk_mod) -> None:
++    """Enable per-operator static kernel cache by wrapping _merge_and_compile_install."""
++    global _op_cache_patched, _orig_merge_and_compile_install
++    if _op_cache_patched or not _is_op_cache_enabled() or not sk_mod._use_process_isolation:
++        return
++    orig_fn = sk_mod._merge_and_compile_install
++    _orig_merge_and_compile_install = orig_fn
++
++    def _wrapped_merge_and_compile_install(
++        gathered_json_dirs: list[Path],
++        result_root: Path,
++        rank,
++        config=None,
++        disable_static_kernel_compile_cache=None,
++        **kwargs,
++    ):
++        return _op_cache_merge_and_compile_install(
++            sk_mod,
++            orig_fn,
++            gathered_json_dirs,
++            result_root,
++            rank,
++            config=config,
++            disable_static_kernel_compile_cache=disable_static_kernel_compile_cache,
++            **kwargs,
++        )
++
++    sk_mod._merge_and_compile_install = _wrapped_merge_and_compile_install
++    _op_cache_patched = True
++    logger.info("[static_kernel op-cache] Per-op static kernel cache hook installed")
++
++
 +_fast_reloaded_install_path: Path | None = None
 +
 +
@@ -180,7 +728,7 @@
      from npugraph_ex._acl_concrete_graph.static_kernel import compile_static_kernel
  
      options = {
-@@ -93,6 +245,11 @@
+@@ -93,6 +784,11 @@ def prepare_static_kernels(forward_fn: Callable[[CUDAGraphMode], None], config:
  
  def release_static_kernels() -> None:
      """Release installed kernels after all participating workers have released their graphs."""
@@ -192,9 +740,11 @@
      from npugraph_ex._acl_concrete_graph.static_kernel import uninstall_static_kernel
  
      uninstall_static_kernel()
+diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
+index f6f13f2..43d2471 100644
 --- a/vllm_ascend/worker/worker.py
 +++ b/vllm_ascend/worker/worker.py
-@@ -84,7 +84,12 @@
+@@ -84,7 +84,12 @@ import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers
  import vllm_ascend.envs as envs_ascend
  from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
  from vllm_ascend.batch_invariant import init_batch_invariance
@@ -208,7 +758,7 @@
  from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
  from vllm_ascend.core.kv_cache_placement import (
      KVPPPhysicalCachePlan,
-@@ -1098,7 +1103,14 @@
+@@ -1098,7 +1103,14 @@ class NPUWorker(GPUWorker):
  
          npugraph_memory_bytes = 0
          if not self.model_config.enforce_eager:

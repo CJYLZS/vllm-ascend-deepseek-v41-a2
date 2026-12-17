@@ -88,7 +88,7 @@ DRY_RUN=1 bash start-server.sh                                # 只打印 docker
 PREPARE_ONLY=1 bash start-server.sh                           # 仅建树与校验（不重启、不碰卡）
 ```
 
-- **默认缓存自动命中**：同一宿主机使用同一 `NAME`（默认 `dsv41`）和相同参数重启时，`tree-v0340`、`triton`/`numba`/`pycache`/`static_kernel_compile_outputs` 与 `static_kernel_install_cache` 均会自动挂载复用；重启约 **5 min** 到 READY，首条请求 **< 1 s**（注：全新环境首次开启 `STATIC_KERNEL=1` 冷编译静态算子约需 **40 min**，完成后后续重启即享受快加载；若曾因动态显存 profiling 导致 KV block 数 ±1–2 波动而未命中快加载，可按下方 `NUM_GPU_BLOCKS_OVERRIDE` 固定）。
+- **默认缓存自动命中**：同一宿主机使用同一 `NAME`（默认 `dsv41`）和相同参数重启时，`tree-v0340`、`triton`/`numba`/`pycache`/`static_kernel_compile_outputs` 与 `static_kernel_install_cache` 均会自动挂载复用；重启约 **5 min** 到 READY，首条请求 **< 1 s**（注：全新环境首次开启 `STATIC_KERNEL=1` 冷编译静态算子约需 **35 min**（已默认启用并发限流与孤儿进程回收，无僵尸进程风险），完成后后续重启即享受快加载；若曾因动态显存 profiling 导致 KV block 数 ±1–2 波动而未命中快加载，可按下方 `NUM_GPU_BLOCKS_OVERRIDE` 固定）。
 - 默认服务名 `DeepSeek-V4.1-Flash`，端口 `8000`，容器名 `dsv41`（`NAME` 可覆盖）。
 
 ### 2.2 进阶自定义（本地 SSD 缓存 / 外部 KV 池 / 多机共享仓库）
@@ -140,7 +140,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `BLOCK` | 128 | prefix cache 块粒度 |
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
 | `CUDAGRAPH_MODE` | `FULL_AND_PIECEWISE` | `FULL` 用于 decode，`PIECEWISE`（Breakable）用于短/残余 prefill；回退纯 decode 可设 `FULL_DECODE_ONLY` |
-| `PREFILL_CUDAGRAPH_SIZES` | `16,32,64,128,144,192,256` | Breakable `PIECEWISE` prefill 捕获桶（覆盖单块残差 prefill，超桶回退 eager + SWA replay） |
+| `PREFILL_CUDAGRAPH_SIZES` | `16,32,64,128,144,192,256,512` | Breakable `PIECEWISE` prefill 捕获桶（覆盖短/残余 prefill，超桶回退 eager + SWA replay） |
 | `DECODE_CUDAGRAPH_REQ_SIZES` | `1,2,3,4,5,6,8,10,12,14,16,20,24,28,32` | `FULL_AND_PIECEWISE` 下的 15 个 decode 请求数桶（对齐上游 `decode_cudagraph_capture_grid(32)`） |
 | `STATIC_KERNEL` | `1` | 静态算子编译优化（`enable_static_kernel=true`，首次冷编译，后续重启复用缓存） |
 | `SUPER_KERNEL` | `0` | 显式关闭 `enable_super_kernel`（避免 `enable_static_kernel=true` 自动开启导致每个 FULL 图 ~8 分钟不可缓存优化） |
@@ -153,6 +153,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `STATIC_KERNEL_CACHE_DIR` | `$CACHE_DIR/static_kernel_compile_outputs` | 静态算子编译缓存宿主机目录（挂载至容器 `/workspace/static_kernel_compile_outputs`，支持跨机同步复用） |
 | `STATIC_KERNEL_INSTALL_CACHE_DIR` | `$CACHE_DIR/static_kernel_install_cache` | `static_kernel` 预安装快照缓存目录（挂载至 `/workspace/static_kernel_install_cache`，命中指纹后 0.8s 一次性加载） |
 | `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD` | `1`（环境变量） | 启用 `0008` 静态算子预安装快照快加载（设 `0` 可回退逐桶检查流程） |
+| `VLLM_ASCEND_STATIC_KERNEL_JOBS` | `96` | `op_compiler` 并发编译作业上限（配合 `TE_PARALLEL_COMPILER=1`、`CANN_KNOWLEDGE_BANK_PROCESS_NUM=1`、`MAX_COMPILE_CORE_NUMBER=1` 与 `PR_SET_CHILD_SUBREAPER` 抑制并发风暴与孤儿 `RouteServer` 僵尸，单桶冷编约提速 1.81×） |
+| `VLLM_ASCEND_STATIC_KERNEL_OP_CACHE` | `1` | 按算子内容 SHA-256 的跨配置增量静态核缓存（落盘至 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/`；修改 `BAT` 或图桶表触发桶级未命中时仅编译新增算子，设 `0` 关闭） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
@@ -192,8 +194,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
     curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
     ```
 - **静态算子缓存与快照快加载（`STATIC_KERNEL=1` + `0008`）**：
-  - **首次启动与常规重启**：首次冷启动对 37 张图（7 `PIECEWISE` + 15 `FULL` + 15 `dspark FULL`）执行静态算子编译，总耗时约 **40 分钟**；产物持久化至 `$STATIC_KERNEL_CACHE_DIR`（`.run` 与索引），并在图捕获结束后自动向 `$STATIC_KERNEL_INSTALL_CACHE_DIR/sk_<fp>/` 保存一份约 **111 MB** 的预安装快照（含 CANN、卡型、模型/量化/并行度、图桶表、`NUM_GPU_BLOCKS` 等完整指纹）。
-  - **后续重启秒级加载**：指纹一致时，8 个 rank 在图捕获前通过 `_aclnn_reselect_static_kernel_with_path` 约 **0.8 s** 一次性加载预安装快照，跳过 37 次逐桶 Gloo 同步与 `.run` 校验安装，`Graph capturing` 从 ~241 s 降至 **~22 s**，总起服耗时约 **5 分钟**。指纹任一项变化时自动回退标准流程并生成新快照；设 `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD=0` 可手动关闭快加载，设 `STATIC_KERNEL=0` 可跳过静态算子编译。
+  - **首次启动与常规重启**：首次冷启动对 38 张图（8 `PIECEWISE` + 15 `FULL` + 15 `dspark FULL`）执行静态算子编译，总耗时约 **35 分钟**（通过 `VLLM_ASCEND_STATIC_KERNEL_JOBS=96` + 单核 `TE_PARALLEL_COMPILER=1` + `PR_SET_CHILD_SUBREAPER` 包装抑制多卡进程风暴并保证编译期零僵尸）；产物持久化至 `$STATIC_KERNEL_CACHE_DIR`（`.run` 与 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/` 单算子缓存，变更 `BAT` 或桶配置时仅增量编译 miss 算子），并在图捕获结束后自动向 `$STATIC_KERNEL_INSTALL_CACHE_DIR/sk_<fp>/` 保存预安装快照（含 CANN、卡型、模型/量化/并行度、图桶表、`NUM_GPU_BLOCKS` 等完整指纹）。
+  - **后续重启秒级加载**：指纹一致时，8 个 rank 在图捕获前通过 `_aclnn_reselect_static_kernel_with_path` 约 **0.8 s** 一次性加载预安装快照，跳过 38 次逐桶 Gloo 同步与 `.run` 校验安装，`Graph capturing` 从 ~241 s 降至 **~22 s**，总起服耗时约 **5 分钟**。指纹任一项变化时自动回退增量/标准流程并生成新快照；设 `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD=0` 可关闭快加载，`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE=0` 可关闭单算子增量缓存，设 `STATIC_KERNEL=0` 可跳过静态算子编译。
   - **跨机器缓存复用**：相同卡型（910B3）、驱动与 CANN / 镜像版本间可直接复用。若目标机希望首启即达到 ~5 min 快启动，可直接同步整个 `$CACHE_DIR`（包含 `static_kernel_install_cache/`、`static_kernel_compile_outputs/`、`triton/`、`numba/`、`vllm_cache/`）；若只需跨机免重编、减小传输体积，也可仅导出 `static_kernel_cache/CANN-*.json` 与索引引用的 `.run` 文件（合计约 **34 MB**，目标机首启将自动基于它重装并生成本地快照，约 7.5 min）。注意因索引使用 `fcntl.flock` 文件锁，请复制到目标机**各自独立**的目录，不要多机并发写入同一共享目录：
     ```bash
     # 方式 A（完整同步，目标机首启即命中 fast-reload 与 Triton 缓存，~5 min 就绪）：
@@ -264,7 +266,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0005-packed-cache-slot-mapping-scalar.patch` | `ops/triton/packed_cache_slot_mapping.py`：int32 + 移位/掩码规避 A2 标量 64 位软除法瓶颈 |
 | `0006-tp-shard-qli.patch` | `attention/dsa_v41.py` + `models/deepseek_v41/indexer.py`：TP8 下按请求分片执行 QLI V3 并 AllGather 同步 `selected` 索引 |
 | `0007-breakable-piecewise-swa-replay.patch` | `decoder_replay_layers.py` + `model.py` + `aclgraph_utils.py`：兼容 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` 与 `FULL_AND_PIECEWISE`，保持 SWA bounded replay 生效并在回放前同步刷新 Engram 缓冲区 |
-| `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：在静态算子完成安装后保存带环境/配置/KV块数指纹的预安装快照，后续重启直接一次性 `_aclnn_reselect_static_kernel_with_path` 快加载，跳过逐桶 Gloo 同步与 `.run` 校验安装 |
+| `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：预安装快照指纹与 `_aclnn_reselect_static_kernel_with_path` 秒级快加载；限制 `op_compiler` 并发（`VLLM_ASCEND_STATIC_KERNEL_JOBS`）并注入 `PR_SET_CHILD_SUBREAPER` 回收孤儿 `RouteServer` 进程；按算子 SHA-256 缓存实现跨配置增量静态核编译（`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE`） |
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
 | `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复 |
 | `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
