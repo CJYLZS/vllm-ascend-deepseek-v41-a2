@@ -107,7 +107,7 @@
  assistant_msg_wo_eos_template: str = "{reasoning}{content}{tool_calls}"
  thinking_template: str = "{reasoning_content}"
  
-@@ -51,6 +54,150 @@
+@@ -51,6 +54,161 @@
  tool_output_template: str = "<tool_result>{content}</tool_result>"
  
  
@@ -238,20 +238,31 @@
 +        backend.get_vocab_size(with_added_tokens=False),
 +        len(backend.get_added_tokens_decoder()),
 +    )
-+    token_ids: List[int] = []
++    chunks: List[str] = []
++    parts: List[Optional[int]] = []
 +    cursor = 0
 +    for start, end in prompt.special_spans:
 +        if start > cursor:
-+            token_ids.extend(
-+                plain.encode(prompt[cursor:start], add_special_tokens=False).ids
-+            )
++            chunks.append(prompt[cursor:start])
++            parts.append(None)
 +        token = prompt[start:end]
 +        if token not in special_ids:
 +            raise ValueError(f"Tokenizer does not define control token {token!r}")
-+        token_ids.append(special_ids[token])
++        parts.append(special_ids[token])
 +        cursor = end
 +    if cursor < len(prompt):
-+        token_ids.extend(plain.encode(prompt[cursor:], add_special_tokens=False).ids)
++        chunks.append(prompt[cursor:])
++        parts.append(None)
++    encoded = (
++        plain.encode_batch(chunks, add_special_tokens=False) if chunks else []
++    )
++    chunk_iter = iter(encoded)
++    token_ids: List[int] = []
++    for part in parts:
++        if part is None:
++            token_ids.extend(next(chunk_iter).ids)
++        else:
++            token_ids.append(part)
 +    return token_ids
 +
 +

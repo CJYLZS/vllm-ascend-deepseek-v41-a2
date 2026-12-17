@@ -9,8 +9,8 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 7 个 prefill 桶 `[16..256]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
-`max_model_len=524288`、KV 外部池 `16 GB/rank`（128 GiB/机）。
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
+`max_model_len=1048576`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
 
@@ -18,23 +18,23 @@
 
 | 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **23.33** | **29.26** | **34.99** | **41.89** |
-| 单流吞吐 (tok/s/流) | 189.3 | 117.2 | 90.1 | 72.3 |
-| 聚合吞吐 (tok/s) | 189.3 | 468.8 | 720.7 | 1156.9 |
-| A_spec | 4.59 | 4.13 | 4.11 | 4.13 |
-| TTFT 中位数 (s) | **0.215** | **0.561** | **0.714** | **0.624** |
+| **每步 ITL (ms)** | **23.15** | **29.44** | **34.28** | **41.50** |
+| 单流吞吐 (tok/s/流) | 212.5 | 151.4 | 127.3 | 75.0 |
+| 聚合吞吐 (tok/s) | 212.5 | 605.5 | 1018.2 | 1199.5 |
+| A_spec | 5.13 | 4.95 | 4.80 | 4.21 |
+| TTFT 中位数 (s) | **0.200** | **0.449** | **0.634** | **0.751** |
 
-**128K prompt → 1024 输出**（prefix cache 预热；其中 `c=16` 为 8 轮合并统计）：
+**128K prompt → 1024 输出**（prefix cache 预热）：
 
-| 并发 | 1 | 4 | 8 | 16 *(8 轮合并)* |
+| 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **23.67** | **30.17** | **36.03** | **46.55** |
-| 单流吞吐 (tok/s/流) | 141.3 | 98.9 | 73.8 | 58.0 |
-| 聚合吞吐 (tok/s) | 141.3 | 395.6 | 590.1 | 927.5 |
-| A_spec | 3.70 | 3.66 | 3.69 | 3.66 |
-| TTFT 中位数 (s) | **0.752** | **1.325** | **1.699** | **1.983** |
+| **每步 ITL (ms)** | **23.66** | **29.56** | **35.70** | **45.58** |
+| 单流吞吐 (tok/s/流) | 185.6 | 100.0 | 74.0 | 57.6 |
+| 聚合吞吐 (tok/s) | 185.6 | 400.2 | 592.4 | 921.7 |
+| A_spec | 4.89 | 3.76 | 3.60 | 3.51 |
+| TTFT 中位数 (s) | **0.692** | **1.012** | **1.561** | **1.800** |
 
-- **HBM KV 容量**：**3,715,998 tokens**（并发 7.09x，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`，实测峰值 HBM 64,178 / 65,536 MB、余量约 1.33 GiB；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
+- **HBM KV 容量**：**4,018,894 tokens**（并发 3.83x @ 1M，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`，实测峰值 HBM 64,383 / 65,536 MB、余量约 1.15 GiB；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
 - **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
 
@@ -135,7 +135,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `MAXLEN` | 1048576 | 线上常用 `524288`；改动会使编译缓存失效 |
 | `BAT` | 4096 | `max_num_batched_tokens` |
 | `MAX_SEQS` | 32 | 最大并发序列数 |
-| `GPU_UTIL` | 0.94 | HBM 显存利用率上限（实测峰值 64,178 / 65,536 MB，留有约 1.33 GiB 余量） |
+| `GPU_UTIL` | 0.94 | HBM 显存利用率上限（实测峰值 64,383 / 65,536 MB，留有约 1.15 GiB 余量） |
 | `RENDERER_NUM_WORKERS` | 8 | 前端多线程 tokenization worker 数（长上下文高并发避免单线程排队） |
 | `BLOCK` | 128 | prefix cache 块粒度 |
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
@@ -268,7 +268,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0007-breakable-piecewise-swa-replay.patch` | `decoder_replay_layers.py` + `model.py` + `aclgraph_utils.py`：兼容 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` 与 `FULL_AND_PIECEWISE`，保持 SWA bounded replay 生效并在回放前同步刷新 Engram 缓冲区 |
 | `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：预安装快照指纹与 `_aclnn_reselect_static_kernel_with_path` 秒级快加载；限制 `op_compiler` 并发（`VLLM_ASCEND_STATIC_KERNEL_JOBS`）并注入 `PR_SET_CHILD_SUBREAPER` 回收孤儿 `RouteServer` 进程；按算子 SHA-256 缓存实现跨配置增量静态核编译（`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE`） |
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
-| `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复 |
+| `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复、`tokenize_prompt` 改用 `encode_batch` 释放 GIL 避免高并发长 prompt TTFT 退化 |
 | `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
 | `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 零宽空格逃逸防护（仅 `VLLM_1214_PATCH=0` 时回退使用） |
 
