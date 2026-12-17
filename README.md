@@ -74,22 +74,40 @@ bash reassemble_engram_weights.sh
 
 ## 2. 快速开始
 
+### 2.1 一键默认启动（开箱全量优化 + 重启自动命中缓存）
+
+默认参数已内置全套性能优化与持久化缓存（6 个 gate + `HCCL_OP_EXPANSION_MODE=AIV` + Breakable ACLGraph + `GPU_UTIL=0.94` + 1214/EC/mm-encoder + `STATIC_KERNEL=1` + `0008` 静态算子快照快加载 + Triton/Numba/vLLM/pycache 持久化挂载），无需额外开关：
+
 ```bash
 # 镜像默认取 base.conf 的 BASE_IMAGE（v0.34.0rc1）
 export MODEL=/path/to/DeepSeek-V4.1-Flash-1214-w4a8-Ascend
 
-bash start-server.sh                                          # 起服（首次自动建 tree-v0340 并打补丁）
-FORCE=1 WAIT=1 bash start-server.sh                           # 重启 + 等 READY + 自检
+bash start-server.sh                                          # 首次起服（自动建 tree-v0340、打补丁并冷编译静态算子）
+FORCE=1 WAIT=1 bash start-server.sh                           # 后续重启 + 等 READY + 自检（自动命中全部缓存，~5 min 就绪）
 DRY_RUN=1 bash start-server.sh                                # 只打印 docker 命令，不起容器
-
-# 推荐线上配置：512K 上下文 + 16 GB/rank 外部 KV 池（整机 128 GiB）
-KV_OFFLOAD=1 MAXLEN=524288 bash start-server.sh
-
-# 仅建树与校验（不重启、不碰卡）
-PREPARE_ONLY=1 bash start-server.sh
+PREPARE_ONLY=1 bash start-server.sh                           # 仅建树与校验（不重启、不碰卡）
 ```
 
-起服到 READY 约 **9~11 min**（含 32 条目标图 + 32 条 DSpark 草稿图捕获）。默认服务名 `DeepSeek-V4.1-Flash`，端口 `8000`，容器名 `dsv41`（`NAME` 可覆盖）。
+- **默认缓存自动命中**：同一宿主机使用同一 `NAME`（默认 `dsv41`）和相同参数重启时，`tree-v0340`、`triton`/`numba`/`pycache`/`static_kernel_compile_outputs` 与 `static_kernel_install_cache` 均会自动挂载复用；重启约 **5 min** 到 READY，首条请求 **< 1 s**（注：全新环境首次开启 `STATIC_KERNEL=1` 冷编译静态算子约需 **40 min**，完成后后续重启即享受快加载；若曾因动态显存 profiling 导致 KV block 数 ±1–2 波动而未命中快加载，可按下方 `NUM_GPU_BLOCKS_OVERRIDE` 固定）。
+- 默认服务名 `DeepSeek-V4.1-Flash`，端口 `8000`，容器名 `dsv41`（`NAME` 可覆盖）。
+
+### 2.2 进阶自定义（本地 SSD 缓存 / 外部 KV 池 / 多机共享仓库）
+
+若补丁仓库或工作目录位于 NFS，或多台机器共享同一仓库目录，建议将源码树与缓存目录重定向到各机本地 SSD，避免导入/编译期 NFS I/O 与跨机滚动重启时的 `.nfs*` 文件占用冲突，并按需开启外部 KV 池：
+
+```bash
+MODEL=/path/to/DeepSeek-V4.1-Flash-1214-w4a8-Ascend \
+NAME=dsv41 \
+MAXLEN=524288 \
+KV_OFFLOAD=1 \
+SRC_DIR=/var/cache/dsv41/tree-v0340 \
+CACHE_DIR=/var/cache/dsv41/dsv41 \
+PYCACHE_DIR=/var/cache/dsv41/dsv41/pycache \
+NUM_GPU_BLOCKS_OVERRIDE=34184 \
+FORCE=1 bash start-server.sh
+```
+
+- 单独迁移某一类缓存时，还可按需覆盖 `TRITON_CACHE_DIR`、`NUMBA_CACHE_DIR`、`STATIC_KERNEL_CACHE_DIR`、`STATIC_KERNEL_INSTALL_CACHE_DIR`（完整列表见 §4）。
 
 ```bash
 docker stop dsv41
@@ -126,6 +144,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `DECODE_CUDAGRAPH_REQ_SIZES` | `1,2,3,4,5,6,8,10,12,14,16,20,24,28,32` | `FULL_AND_PIECEWISE` 下的 15 个 decode 请求数桶（对齐上游 `decode_cudagraph_capture_grid(32)`） |
 | `STATIC_KERNEL` | `1` | 静态算子编译优化（`enable_static_kernel=true`，首次冷编译，后续重启复用缓存） |
 | `SUPER_KERNEL` | `0` | 显式关闭 `enable_super_kernel`（避免 `enable_static_kernel=true` 自动开启导致每个 FULL 图 ~8 分钟不可缓存优化） |
+| `SRC_DIR` | `${BASE_TREE:-$HERE/tree}` | 打补丁后的源码树目录（本分支默认为 `tree-v0340`；NFS 共享仓库或多机并行重启时建议改到本地盘如 `/var/cache/dsv41/tree-v0340`） |
 | `NUM_GPU_BLOCKS_OVERRIDE` | 未设置 | 可选固定 KV block 数（如 `34184`），用于消除 `GPU_UTIL` 动态 profiling 的 ±1–2 block 抖动导致的 `static_kernel` 缓存失效 |
 | `CACHE_DIR` | `$LOG_DIR/cache` | 编译与运行缓存根目录（含 `vllm_cache`、`kernel_meta`；建议指向本机 SSD 如 `/var/cache/dsv41/<name>`） |
 | `PYCACHE_DIR` | `$LOG_DIR/run/pycache` | Python `.pyc` 缓存宿主机目录（挂载至 `/workspace/run/pycache`，放本地盘可缩短导入与热启动） |
@@ -172,11 +191,16 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
     ```bash
     curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
     ```
-- **静态算子缓存（`STATIC_KERNEL=1`）**：
-  - **首次启动额外开销**：默认对 37 张图（7 `PIECEWISE` + 15 `FULL` + 15 `dspark FULL`）执行静态算子编译，首次冷启动总耗时约 **40 分钟**（图捕获/编译约 34.6 分钟）；产物持久化到宿主机 `$STATIC_KERNEL_CACHE_DIR`（默认 `$LOG_DIR/cache/static_kernel_compile_outputs`）。后续温缓存重启零重编，总耗时约 **10 分钟**（图捕获约 3.4 分钟，仅比 `STATIC_KERNEL=0` 多约 2.2 分钟）；临时调试可设 `STATIC_KERNEL=0` 跳过。
-  - **跨机器缓存复用**：相同卡型（910B3）与 CANN / 镜像版本间可直接复用，仅需同步 `static_kernel_cache/CANN-*.json` 与索引中引用的 `.run` 文件（合计约 **34 MB**，无需拷贝大量临时编译目录）并保持 `static_kernel_compile_outputs/` 下的相对路径不变；因索引使用 `fcntl.flock` 文件锁，请复制到目标机**各自独立**的 `$STATIC_KERNEL_CACHE_DIR`，不要多机并发写入同一共享目录：
+- **静态算子缓存与快照快加载（`STATIC_KERNEL=1` + `0008`）**：
+  - **首次启动与常规重启**：首次冷启动对 37 张图（7 `PIECEWISE` + 15 `FULL` + 15 `dspark FULL`）执行静态算子编译，总耗时约 **40 分钟**；产物持久化至 `$STATIC_KERNEL_CACHE_DIR`（`.run` 与索引），并在图捕获结束后自动向 `$STATIC_KERNEL_INSTALL_CACHE_DIR/sk_<fp>/` 保存一份约 **111 MB** 的预安装快照（含 CANN、卡型、模型/量化/并行度、图桶表、`NUM_GPU_BLOCKS` 等完整指纹）。
+  - **后续重启秒级加载**：指纹一致时，8 个 rank 在图捕获前通过 `_aclnn_reselect_static_kernel_with_path` 约 **0.8 s** 一次性加载预安装快照，跳过 37 次逐桶 Gloo 同步与 `.run` 校验安装，`Graph capturing` 从 ~241 s 降至 **~22 s**，总起服耗时约 **5 分钟**。指纹任一项变化时自动回退标准流程并生成新快照；设 `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD=0` 可手动关闭快加载，设 `STATIC_KERNEL=0` 可跳过静态算子编译。
+  - **跨机器缓存复用**：相同卡型（910B3）、驱动与 CANN / 镜像版本间可直接复用。若目标机希望首启即达到 ~5 min 快启动，可直接同步整个 `$CACHE_DIR`（包含 `static_kernel_install_cache/`、`static_kernel_compile_outputs/`、`triton/`、`numba/`、`vllm_cache/`）；若只需跨机免重编、减小传输体积，也可仅导出 `static_kernel_cache/CANN-*.json` 与索引引用的 `.run` 文件（合计约 **34 MB**，目标机首启将自动基于它重装并生成本地快照，约 7.5 min）。注意因索引使用 `fcntl.flock` 文件锁，请复制到目标机**各自独立**的目录，不要多机并发写入同一共享目录：
     ```bash
-    # 在源机导出，并在目标机解压到其独立的 $STATIC_KERNEL_CACHE_DIR（如 runtime/<HOST>/<NAME>/cache/static_kernel_compile_outputs）
+    # 方式 A（完整同步，目标机首启即命中 fast-reload 与 Triton 缓存，~5 min 就绪）：
+    # 源机：tar -cf cache.tar -C "$(dirname "$CACHE_DIR")" "$(basename "$CACHE_DIR")"
+    # 目标机：mkdir -p "$(dirname "$DST_CACHE_DIR")" && tar -xf cache.tar -C "$(dirname "$DST_CACHE_DIR")"
+
+    # 方式 B（轻量同步 ~34 MB，仅同步静态算子 .run 产物，目标机首启后自动生成 install snapshot）：
     python3 -c '
     import json, os, tarfile
     src = "/path/to/src/static_kernel_compile_outputs"
@@ -187,7 +211,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
             rel = v.replace("/workspace/static_kernel_compile_outputs/", "", 1)
             tf.add(f"{src}/{rel}", arcname=rel)
     '
-    # 目标机：mkdir -p "$DST_CACHE" && tar -xzf sk_cache.tar.gz -C "$DST_CACHE"
+    # 目标机：mkdir -p "$DST_SK_CACHE" && tar -xzf sk_cache.tar.gz -C "$DST_SK_CACHE"
     ```
 
 ---
@@ -221,8 +245,8 @@ docker inspect dsv41 --format '{{range .Config.Env}}{{println .}}{{end}}' | grep
 # 3) 校验 AIV 生效（8 个 rank 各 1 份 plog）
 grep -rl 'aivMode\[1\]' runtime/$(hostname -s)/dsv41/logs/ascend_plog/log/run/plog/ | wc -l   # 期望 8
 
-# 4) 检查图捕获与 KV 池（开启 KV_OFFLOAD=1 时）
-grep -E 'Capturing (CUDA|dspark CUDA) graphs.*100%' <server.log> | tail -n 2
+# 4) 检查图捕获、0008 快照快加载与 KV 池（开启 KV_OFFLOAD=1 时）
+grep -E 'Capturing (CUDA|dspark CUDA) graphs.*100%|static_kernel fast-reload' <server.log> | tail -n 12
 curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 ```
 
