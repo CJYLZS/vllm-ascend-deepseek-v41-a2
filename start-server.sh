@@ -109,7 +109,15 @@ if [ "${PGO:-1}" = "0" ]; then
   PGO_SO=""
 fi
 LOG_DIR="${LOG_DIR:-$HERE/runtime/$(hostname -s)/$NAME}"
-STATIC_KERNEL_CACHE_DIR="${STATIC_KERNEL_CACHE_DIR:-$LOG_DIR/cache/static_kernel_compile_outputs}"
+CACHE_DIR="${CACHE_DIR:-$LOG_DIR/cache}"
+PYCACHE_DIR="${PYCACHE_DIR:-$LOG_DIR/run/pycache}"
+TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$CACHE_DIR/triton}"
+NUMBA_CACHE_DIR="${NUMBA_CACHE_DIR:-$CACHE_DIR/numba}"
+STATIC_KERNEL_CACHE_DIR="${STATIC_KERNEL_CACHE_DIR:-$CACHE_DIR/static_kernel_compile_outputs}"
+NUM_GPU_BLOCKS_OVERRIDE="${NUM_GPU_BLOCKS_OVERRIDE:-}"
+if [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ]; then
+  [[ "$NUM_GPU_BLOCKS_OVERRIDE" =~ ^[0-9]+$ ]] || { echo "FATAL: NUM_GPU_BLOCKS_OVERRIDE=$NUM_GPU_BLOCKS_OVERRIDE（应为正整数）" >&2; exit 2; }
+fi
 IMAGE="$IMAGE"; export IMAGE MODEL
 
 # ---- KV 外部池（可选；KV_OFFLOAD=1 才启用）--------------------------------
@@ -159,7 +167,9 @@ done
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "FATAL: 本机没有镜像 $IMAGE（先 docker pull / docker load）" >&2; exit 1; }
 
 mkdir -p "$LOG_DIR/logs/ascend_plog" "$LOG_DIR/logs/ascend_npulog" \
-         "$LOG_DIR/run" "$LOG_DIR/cache/vllm_cache" "$LOG_DIR/cache/kernel_meta" \
+         "$LOG_DIR/run" "$PYCACHE_DIR" \
+         "$CACHE_DIR/vllm_cache" "$CACHE_DIR/kernel_meta" \
+         "$TRITON_CACHE_DIR" "$NUMBA_CACHE_DIR" \
          "$STATIC_KERNEL_CACHE_DIR"
 LOG="$LOG_DIR/logs/server-$(date '+%Y%m%d-%H%M%S').log"
 
@@ -509,6 +519,10 @@ if [ "$MM_ENCODER_PARALLEL" = "1" ]; then
 elif [ "$MM_ENCODER_TP_MODE" != "weights" ]; then
   echo "[start] WARN: MM_ENCODER_PARALLEL=0，忽略 MM_ENCODER_TP_MODE=$MM_ENCODER_TP_MODE" >&2
 fi
+EXTRA_KV_ARGS=()
+if [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ]; then
+  EXTRA_KV_ARGS=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
+fi
 
 RUN_ARGS=(
   --name "$NAME" --privileged --network host --shm-size 512g
@@ -538,12 +552,15 @@ RUN_ARGS=(
   "${KV_MOUNTS[@]}"
   -v "$MODEL:$MODEL:ro"
   -v "$LOG_DIR/run:/workspace/run:rw"
+  -v "$PYCACHE_DIR:/workspace/run/pycache:rw"
   -v "$LOG_DIR/logs:/workspace/logs:rw"
   -v "$LOG_DIR/logs/ascend_plog:/root/ascend:rw"
   -v "$LOG_DIR/logs/ascend_npulog:/var/log/npu:rw"
   -v "$STATIC_KERNEL_CACHE_DIR:/workspace/static_kernel_compile_outputs:rw"
-  -v "$LOG_DIR/cache/kernel_meta:/workspace/kernel_meta:rw"
-  -v "$LOG_DIR/cache/vllm_cache:/root/.cache/vllm:rw"
+  -v "$CACHE_DIR/kernel_meta:/workspace/kernel_meta:rw"
+  -v "$CACHE_DIR/vllm_cache:/root/.cache/vllm:rw"
+  -v "$TRITON_CACHE_DIR:/root/.triton:rw"
+  -v "$NUMBA_CACHE_DIR:/root/.cache/numba:rw"
   -v "$SRC_DIR/vllm-ascend:/vllm-workspace/vllm-ascend:${SRC_MOUNT_MODE:-ro}"
   -v "$SRC_DIR/vllm:/vllm-workspace/vllm:${SRC_MOUNT_MODE:-ro}"
   -w /workspace --entrypoint vllm "$IMAGE"
@@ -562,6 +579,7 @@ RUN_ARGS=(
   --enable-prompt-tokens-details
   "${MM_ARGS[@]}"
   "${KV_ARGS[@]}"
+  "${EXTRA_KV_ARGS[@]}"
   "$@"     # 透传额外 vllm serve 参数，例如 KV offload：
            #   bash start-server.sh \
            #     --kv-transfer-config '{"kv_connector":"AscendStoreConnector",...}'

@@ -126,7 +126,12 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `DECODE_CUDAGRAPH_REQ_SIZES` | `1,2,3,4,5,6,8,10,12,14,16,20,24,28,32` | `FULL_AND_PIECEWISE` 下的 15 个 decode 请求数桶（对齐上游 `decode_cudagraph_capture_grid(32)`） |
 | `STATIC_KERNEL` | `1` | 静态算子编译优化（`enable_static_kernel=true`，首次冷编译，后续重启复用缓存） |
 | `SUPER_KERNEL` | `0` | 显式关闭 `enable_super_kernel`（避免 `enable_static_kernel=true` 自动开启导致每个 FULL 图 ~8 分钟不可缓存优化） |
-| `STATIC_KERNEL_CACHE_DIR` | `$LOG_DIR/cache/static_kernel_compile_outputs` | 静态算子编译缓存宿主机目录（挂载至容器 `/workspace/static_kernel_compile_outputs`，支持跨机同步复用） |
+| `NUM_GPU_BLOCKS_OVERRIDE` | 未设置 | 可选固定 KV block 数（如 `34184`），用于消除 `GPU_UTIL` 动态 profiling 的 ±1–2 block 抖动导致的 `static_kernel` 缓存失效 |
+| `CACHE_DIR` | `$LOG_DIR/cache` | 编译与运行缓存根目录（含 `vllm_cache`、`kernel_meta`；建议指向本机 SSD 如 `/var/cache/dsv41/<name>`） |
+| `PYCACHE_DIR` | `$LOG_DIR/run/pycache` | Python `.pyc` 缓存宿主机目录（挂载至 `/workspace/run/pycache`，放本地盘可缩短导入与热启动） |
+| `TRITON_CACHE_DIR` | `$CACHE_DIR/triton` | Triton JIT 编译缓存宿主机目录（挂载至 `/root/.triton`，消除重启后首请求 JIT 编译卡顿） |
+| `NUMBA_CACHE_DIR` | `$CACHE_DIR/numba` | Numba 编译缓存宿主机目录（挂载至 `/root/.cache/numba`） |
+| `STATIC_KERNEL_CACHE_DIR` | `$CACHE_DIR/static_kernel_compile_outputs` | 静态算子编译缓存宿主机目录（挂载至容器 `/workspace/static_kernel_compile_outputs`，支持跨机同步复用） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
