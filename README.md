@@ -9,7 +9,7 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，7 个 prefill 桶 `[16..256]` + SWA bounded replay）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 7 个 prefill 桶 `[16..256]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
 `max_model_len=524288`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
@@ -18,23 +18,23 @@
 
 | 并发 | 1 | 4 | 8 | 16 |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **25.26** | **32.20** | **37.31** | **44.49** |
-| 单流吞吐 (tok/s/流) | 190.9 | 135.9 | 80.5 | 66.5 |
-| 聚合吞吐 (tok/s) | 190.9 | 543.6 | 644.0 | 1064.0 |
-| A_spec | 5.02 | 4.72 | 3.87 | 4.04 |
-| TTFT 中位数 (s) | **0.256** | **0.731** | **0.771** | **0.815** |
+| **每步 ITL (ms)** | **23.33** | **29.26** | **34.99** | **41.89** |
+| 单流吞吐 (tok/s/流) | 189.3 | 117.2 | 90.1 | 72.3 |
+| 聚合吞吐 (tok/s) | 189.3 | 468.8 | 720.7 | 1156.9 |
+| A_spec | 4.59 | 4.13 | 4.11 | 4.13 |
+| TTFT 中位数 (s) | **0.215** | **0.561** | **0.714** | **0.624** |
 
-**128K prompt → 1024 输出**（prefix cache 预热）：
+**128K prompt → 1024 输出**（prefix cache 预热；其中 `c=16` 为 8 轮合并统计）：
 
-| 并发 | 1 | 4 | 8 | 16 |
+| 并发 | 1 | 4 | 8 | 16 *(8 轮合并)* |
 |---|---|---|---|---|
-| **每步 ITL (ms)** | **25.91** | **32.75** | **38.65** | **47.54** |
-| 单流吞吐 (tok/s/流) | 114.8 | 95.7 | 75.0 | 59.1 |
-| 聚合吞吐 (tok/s) | 114.8 | 382.7 | 600.4 | 945.2 |
-| A_spec | 3.24 | 3.95 | 3.94 | 3.72 |
-| TTFT 中位数 (s) | **0.774** | **1.429** | **1.801** | **2.126** |
+| **每步 ITL (ms)** | **23.67** | **30.17** | **36.03** | **46.55** |
+| 单流吞吐 (tok/s/流) | 141.3 | 98.9 | 73.8 | 58.0 |
+| 聚合吞吐 (tok/s) | 141.3 | 395.6 | 590.1 | 927.5 |
+| A_spec | 3.70 | 3.66 | 3.69 | 3.66 |
+| TTFT 中位数 (s) | **0.752** | **1.325** | **1.699** | **1.983** |
 
-- **HBM KV 容量**：**3,716,215 tokens**（并发 7.09x，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`，实测峰值 HBM 64,294 / 65,536 MB、余量约 1.21 GiB；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
+- **HBM KV 容量**：**3,715,998 tokens**（并发 7.09x，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`，实测峰值 HBM 64,178 / 65,536 MB、余量约 1.33 GiB；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
 - **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
 
@@ -117,13 +117,16 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `MAXLEN` | 1048576 | 线上常用 `524288`；改动会使编译缓存失效 |
 | `BAT` | 4096 | `max_num_batched_tokens` |
 | `MAX_SEQS` | 32 | 最大并发序列数 |
-| `GPU_UTIL` | 0.94 | HBM 显存利用率上限（实测峰值 64,294 / 65,536 MB，留有约 1.21 GiB 余量） |
+| `GPU_UTIL` | 0.94 | HBM 显存利用率上限（实测峰值 64,178 / 65,536 MB，留有约 1.33 GiB 余量） |
 | `RENDERER_NUM_WORKERS` | 8 | 前端多线程 tokenization worker 数（长上下文高并发避免单线程排队） |
 | `BLOCK` | 128 | prefix cache 块粒度 |
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
 | `CUDAGRAPH_MODE` | `FULL_AND_PIECEWISE` | `FULL` 用于 decode，`PIECEWISE`（Breakable）用于短/残余 prefill；回退纯 decode 可设 `FULL_DECODE_ONLY` |
 | `PREFILL_CUDAGRAPH_SIZES` | `16,32,64,128,144,192,256` | Breakable `PIECEWISE` prefill 捕获桶（覆盖单块残差 prefill，超桶回退 eager + SWA replay） |
-| `DECODE_CUDAGRAPH_REQ_SIZES` | `1..32` | `FULL_AND_PIECEWISE` 下的 32 个 decode 请求数桶 |
+| `DECODE_CUDAGRAPH_REQ_SIZES` | `1,2,3,4,5,6,8,10,12,14,16,20,24,28,32` | `FULL_AND_PIECEWISE` 下的 15 个 decode 请求数桶（对齐上游 `decode_cudagraph_capture_grid(32)`） |
+| `STATIC_KERNEL` | `1` | 静态算子编译优化（`enable_static_kernel=true`，首次冷编译，后续重启复用缓存） |
+| `SUPER_KERNEL` | `0` | 显式关闭 `enable_super_kernel`（避免 `enable_static_kernel=true` 自动开启导致每个 FULL 图 ~8 分钟不可缓存优化） |
+| `STATIC_KERNEL_CACHE_DIR` | `$LOG_DIR/cache/static_kernel_compile_outputs` | 静态算子编译缓存宿主机目录（挂载至容器 `/workspace/static_kernel_compile_outputs`，支持跨机同步复用） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
@@ -134,7 +137,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 ---
 
-## 5. PGO 与 KV 外部池
+## 5. PGO、KV 外部池与静态算子缓存
 
 - **PGO libpython**（官方镜像自带 Python 未启用 PGO/LTO，挂载 PGO+LTO 版 `libpython3.12.so.1.0` 可再降 ~3%–5% 每步时延；挂载落点由 `base_pgo_dest` 从镜像实时探测，外部用户提供三种方式）：
   1. **直接下载预编译 Release Asset（推荐，aarch64 / openEuler 24.03 / Python 3.12.13）**：
@@ -155,6 +158,23 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
   - 验证命令：
     ```bash
     curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
+    ```
+- **静态算子缓存（`STATIC_KERNEL=1`）**：
+  - **首次启动额外开销**：默认对 37 张图（7 `PIECEWISE` + 15 `FULL` + 15 `dspark FULL`）执行静态算子编译，首次冷启动总耗时约 **40 分钟**（图捕获/编译约 34.6 分钟）；产物持久化到宿主机 `$STATIC_KERNEL_CACHE_DIR`（默认 `$LOG_DIR/cache/static_kernel_compile_outputs`）。后续温缓存重启零重编，总耗时约 **10 分钟**（图捕获约 3.4 分钟，仅比 `STATIC_KERNEL=0` 多约 2.2 分钟）；临时调试可设 `STATIC_KERNEL=0` 跳过。
+  - **跨机器缓存复用**：相同卡型（910B3）与 CANN / 镜像版本间可直接复用，仅需同步 `static_kernel_cache/CANN-*.json` 与索引中引用的 `.run` 文件（合计约 **34 MB**，无需拷贝大量临时编译目录）并保持 `static_kernel_compile_outputs/` 下的相对路径不变；因索引使用 `fcntl.flock` 文件锁，请复制到目标机**各自独立**的 `$STATIC_KERNEL_CACHE_DIR`，不要多机并发写入同一共享目录：
+    ```bash
+    # 在源机导出，并在目标机解压到其独立的 $STATIC_KERNEL_CACHE_DIR（如 runtime/<HOST>/<NAME>/cache/static_kernel_compile_outputs）
+    python3 -c '
+    import json, os, tarfile
+    src = "/path/to/src/static_kernel_compile_outputs"
+    d = json.load(open(f"{src}/static_kernel_cache/CANN-9.3.0_Ascend910B3.json"))
+    with tarfile.open("sk_cache.tar.gz", "w:gz") as tf:
+        tf.add(f"{src}/static_kernel_cache/CANN-9.3.0_Ascend910B3.json", arcname="static_kernel_cache/CANN-9.3.0_Ascend910B3.json")
+        for v in set(d.values()):
+            rel = v.replace("/workspace/static_kernel_compile_outputs/", "", 1)
+            tf.add(f"{src}/{rel}", arcname=rel)
+    '
+    # 目标机：mkdir -p "$DST_CACHE" && tar -xzf sk_cache.tar.gz -C "$DST_CACHE"
     ```
 
 ---

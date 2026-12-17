@@ -66,6 +66,21 @@ case "$MULTISTREAM_SHARED_EXPERT" in
   0|false|False) MULTISTREAM_SHARED_EXPERT=false ;;
   *) echo "FATAL: MULTISTREAM_SHARED_EXPERT=$MULTISTREAM_SHARED_EXPERT（应为 0/1）" >&2; exit 2 ;;
 esac
+# 静态算子编译：1=开（默认，8K/128K decode ITL 再降 3.2~8.6%），0=关。
+# ★ enable_static_kernel=true 在 torch_npu 中会默认连带打开 enable_super_kernel=true，
+#   而 SuperKernel 对每个 60 层 FULL decode 图需 ~8 min 且不跨重启缓存；故默认显式关闭 SUPER_KERNEL=0。
+STATIC_KERNEL="${STATIC_KERNEL:-1}"
+case "$STATIC_KERNEL" in
+  1|true|True)   STATIC_KERNEL=true ;;
+  0|false|False) STATIC_KERNEL=false ;;
+  *) echo "FATAL: STATIC_KERNEL=$STATIC_KERNEL（应为 0/1）" >&2; exit 2 ;;
+esac
+SUPER_KERNEL="${SUPER_KERNEL:-0}"
+case "$SUPER_KERNEL" in
+  1|true|True)   SUPER_KERNEL=true ;;
+  0|false|False) SUPER_KERNEL=false ;;
+  *) echo "FATAL: SUPER_KERNEL=$SUPER_KERNEL（应为 0/1）" >&2; exit 2 ;;
+esac
 # 打补丁后的源码树放这里。★ 按分支分家（base.conf 的 BASE_TREE_DIR），
 # 这样 rc2 基座的 tree/ 与本分支的 tree-v0300/ 能**并存**，A/B 随时切；
 # 若两分支共用 tree/，切分支就原地重建、把另一份基座的树覆盖掉（旧树不可复现）。
@@ -75,6 +90,7 @@ SRC_DIR="${SRC_DIR:-${BASE_TREE:-$HERE/tree}}"
 PGO_SO="${PGO_SO:-}"
 [ -n "$PGO_SO" ] || [ -z "${BASE_PGO_SO_REL:-}" ] || PGO_SO="$HERE/$BASE_PGO_SO_REL"
 LOG_DIR="${LOG_DIR:-$HERE/runtime/$(hostname -s)/$NAME}"
+STATIC_KERNEL_CACHE_DIR="${STATIC_KERNEL_CACHE_DIR:-$LOG_DIR/cache/static_kernel_compile_outputs}"
 IMAGE="$IMAGE"; export IMAGE MODEL
 
 # ---- KV 外部池（可选；KV_OFFLOAD=1 才启用）--------------------------------
@@ -84,13 +100,13 @@ IMAGE="$IMAGE"; export IMAGE MODEL
 KV_CONF_DIR="${KV_CONF_DIR:-$LOG_DIR/kv}"   # 实例级 conf 目录，交给 kv_offload.sh
 source "$HERE/kv_offload.sh"
 
-# ACLGraph 模式与桶表（默认 FULL_AND_PIECEWISE + 7 桶 prefill，配合 0007 + Breakable ACLGraph）：
+# ACLGraph 模式与桶表（默认 FULL_AND_PIECEWISE + 7 桶 prefill + 15 桶 decode，配合 0007 + Breakable ACLGraph + STATIC_KERNEL=1）：
 # - prefill 桶 [16..256] 覆盖单块残差 prefill（含 res=128 的 256-token 批），超桶或长 prefill 自动回退 eager + SWA bounded replay；
-# - decode 按并发请求数 1..32（对应 32 个 FULL 图与 32 个 DSpark 6N 草稿图）；
+# - decode 按并发请求数捕获 15 桶（对齐上游 vLLM decode_cudagraph_capture_grid(32)，对应 15 个 FULL 图与 15 个 DSpark 6N 草稿图）；
 # - 如需回退纯 decode 捕获并多留 ~135K KV tokens，可设 CUDAGRAPH_MODE=FULL_DECODE_ONLY。
 CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_AND_PIECEWISE}"
 PREFILL_CUDAGRAPH_SIZES="${PREFILL_CUDAGRAPH_SIZES:-16,32,64,128,144,192,256}"
-DECODE_CUDAGRAPH_REQ_SIZES="${DECODE_CUDAGRAPH_REQ_SIZES:-1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32}"
+DECODE_CUDAGRAPH_REQ_SIZES="${DECODE_CUDAGRAPH_REQ_SIZES:-1,2,3,4,5,6,8,10,12,14,16,20,24,28,32}"
 # decode 兼容桶表（仅 CUDAGRAPH_MODE=FULL_DECODE_ONLY 等非 PIECEWISE 模式使用）：上游 27 桶 + 补 7 个 6N。
 CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES:-1,2,4,8,16,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192}"
 
@@ -125,7 +141,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "FATAL: 本机没有镜�
 
 mkdir -p "$LOG_DIR/logs/ascend_plog" "$LOG_DIR/logs/ascend_npulog" \
          "$LOG_DIR/run" "$LOG_DIR/cache/vllm_cache" "$LOG_DIR/cache/kernel_meta" \
-         "$LOG_DIR/cache/static_kernel_compile_outputs"
+         "$STATIC_KERNEL_CACHE_DIR"
 LOG="$LOG_DIR/logs/server-$(date '+%Y%m%d-%H%M%S').log"
 
 # ---- 已有一个吃 8 卡的容器就别重复起 -------------------------------------
@@ -424,7 +440,7 @@ esac
 # 我们只是打开配置项，不涉及任何补丁。实测 8K→1K 四档每步时延 −1.3~−4.6%，
 # 生效自证 = 日志 `shared_experts.py:180` 的 "Shared expert split computation
 # validation passed"。回退：MULTISTREAM_SHARED_EXPERT=0。
-ADDL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false},"multistream_overlap_shared_expert":'"${MULTISTREAM_SHARED_EXPERT:-1}"'}'
+ADDL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":'"${STATIC_KERNEL}"',"enable_super_kernel":'"${SUPER_KERNEL}"'},"multistream_overlap_shared_expert":'"${MULTISTREAM_SHARED_EXPERT}"'}'
 SPEC_JSON="{\"method\":\"dspark\",\"num_speculative_tokens\":${SPEC_TOKENS},\"enforce_eager\":false}"
 MTLOAD_JSON='{"enable_multithread_load":true,"num_threads":128}'
 
@@ -463,7 +479,7 @@ RUN_ARGS=(
   -v "$LOG_DIR/logs:/workspace/logs:rw"
   -v "$LOG_DIR/logs/ascend_plog:/root/ascend:rw"
   -v "$LOG_DIR/logs/ascend_npulog:/var/log/npu:rw"
-  -v "$LOG_DIR/cache/static_kernel_compile_outputs:/workspace/static_kernel_compile_outputs:rw"
+  -v "$STATIC_KERNEL_CACHE_DIR:/workspace/static_kernel_compile_outputs:rw"
   -v "$LOG_DIR/cache/kernel_meta:/workspace/kernel_meta:rw"
   -v "$LOG_DIR/cache/vllm_cache:/root/.cache/vllm:rw"
   -v "$SRC_DIR/vllm-ascend:/vllm-workspace/vllm-ascend:${SRC_MOUNT_MODE:-ro}"
