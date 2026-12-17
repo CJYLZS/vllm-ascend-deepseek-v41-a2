@@ -132,6 +132,12 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
 | `PASSTHRU_ENVS_STR` | 6 gate + AIV + Breakable | 覆盖会整串替换；仅追加时请保留默认 6 个 gate、`HCCL_OP_EXPANSION_MODE=AIV` 与 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` |
+| `VLLM_1214_PATCH` | `1` | 启用 `vllm-1214.patch`（`0` 回退原 `vllm.patch`） |
+| `EC_PATCH` | `1` | 启用 `vllm-ec.patch` 并注入 encoder 缓存与计算预算环境变量 |
+| `ENCODER_CACHE_TOKENS` | `32768` | 控制 `encoder_cache_size`（缓解多模态 prefix-cache 场景调度卡死，仅 `EC_PATCH=1` 生效） |
+| `ENCODER_COMPUTE_TOKENS` | `0` | 控制单步 `max_num_encoder_input_tokens`（`0` 表示沿用 `BAT`，保持 `0` 以防 profiling 显存/OOM 风险） |
+| `MM_ENCODER_PARALLEL` | `1` | 启用 `1001-mm-encoder-data-parallel.patch` 视觉编码器 TP 数据并行 |
+| `MM_ENCODER_TP_MODE` | `data` | 多模态编码器 TP 模式（`data` \| `weights`，仅 `MM_ENCODER_PARALLEL=1` 生效，透传 `--mm-encoder-tp-mode`） |
 
 内置 `--enable-prompt-tokens-details`，在 API 响应中返回 `cached_tokens` / `created_cache_tokens`。
 
@@ -217,7 +223,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-`series.conf` 包含 **6 个 `vllm-ascend` 补丁 + 1 个 `vllm` 侧补丁**：
+默认包含 **7 个 `vllm-ascend` 补丁（`series.conf` 6 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch`）**：
 
 | 补丁 | 作用 |
 |---|---|
@@ -227,7 +233,10 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0005-packed-cache-slot-mapping-scalar.patch` | `ops/triton/packed_cache_slot_mapping.py`：int32 + 移位/掩码规避 A2 标量 64 位软除法瓶颈 |
 | `0006-tp-shard-qli.patch` | `attention/dsa_v41.py` + `models/deepseek_v41/indexer.py`：TP8 下按请求分片执行 QLI V3 并 AllGather 同步 `selected` 索引 |
 | `0007-breakable-piecewise-swa-replay.patch` | `decoder_replay_layers.py` + `model.py` + `aclgraph_utils.py`：兼容 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` 与 `FULL_AND_PIECEWISE`，保持 SWA bounded replay 生效并在回放前同步刷新 Engram 缓冲区 |
-| `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 逃逸防护 |
+| `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
+| `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复 |
+| `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
+| `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 零宽空格逃逸防护（仅 `VLLM_1214_PATCH=0` 时回退使用） |
 
 > 注：原 `0003-dsa-v1-o-proj-2d.patch` 已由上游 `#21782` 合入，在 `v0.34.0rc1` 中退役；原 `0101`（MRV2 抢占恢复修复）已由上游内置。
 
