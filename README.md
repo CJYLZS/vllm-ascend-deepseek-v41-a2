@@ -132,6 +132,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `TRITON_CACHE_DIR` | `$CACHE_DIR/triton` | Triton JIT 编译缓存宿主机目录（挂载至 `/root/.triton`，消除重启后首请求 JIT 编译卡顿） |
 | `NUMBA_CACHE_DIR` | `$CACHE_DIR/numba` | Numba 编译缓存宿主机目录（挂载至 `/root/.cache/numba`） |
 | `STATIC_KERNEL_CACHE_DIR` | `$CACHE_DIR/static_kernel_compile_outputs` | 静态算子编译缓存宿主机目录（挂载至容器 `/workspace/static_kernel_compile_outputs`，支持跨机同步复用） |
+| `STATIC_KERNEL_INSTALL_CACHE_DIR` | `$CACHE_DIR/static_kernel_install_cache` | `static_kernel` 预安装快照缓存目录（挂载至 `/workspace/static_kernel_install_cache`，命中指纹后 0.8s 一次性加载） |
+| `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD` | `1`（环境变量） | 启用 `0008` 静态算子预安装快照快加载（设 `0` 可回退逐桶检查流程） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
@@ -228,7 +230,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-默认包含 **7 个 `vllm-ascend` 补丁（`series.conf` 6 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch`）**：
+默认包含 **8 个 `vllm-ascend` 补丁（`series.conf` 7 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch`）**：
 
 | 补丁 | 作用 |
 |---|---|
@@ -238,6 +240,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0005-packed-cache-slot-mapping-scalar.patch` | `ops/triton/packed_cache_slot_mapping.py`：int32 + 移位/掩码规避 A2 标量 64 位软除法瓶颈 |
 | `0006-tp-shard-qli.patch` | `attention/dsa_v41.py` + `models/deepseek_v41/indexer.py`：TP8 下按请求分片执行 QLI V3 并 AllGather 同步 `selected` 索引 |
 | `0007-breakable-piecewise-swa-replay.patch` | `decoder_replay_layers.py` + `model.py` + `aclgraph_utils.py`：兼容 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` 与 `FULL_AND_PIECEWISE`，保持 SWA bounded replay 生效并在回放前同步刷新 Engram 缓冲区 |
+| `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：在静态算子完成安装后保存带环境/配置/KV块数指纹的预安装快照，后续重启直接一次性 `_aclnn_reselect_static_kernel_with_path` 快加载，跳过逐桶 Gloo 同步与 `.run` 校验安装 |
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
 | `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复 |
 | `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |

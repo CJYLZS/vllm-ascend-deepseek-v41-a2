@@ -114,6 +114,7 @@ PYCACHE_DIR="${PYCACHE_DIR:-$LOG_DIR/run/pycache}"
 TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$CACHE_DIR/triton}"
 NUMBA_CACHE_DIR="${NUMBA_CACHE_DIR:-$CACHE_DIR/numba}"
 STATIC_KERNEL_CACHE_DIR="${STATIC_KERNEL_CACHE_DIR:-$CACHE_DIR/static_kernel_compile_outputs}"
+STATIC_KERNEL_INSTALL_CACHE_DIR="${STATIC_KERNEL_INSTALL_CACHE_DIR:-$CACHE_DIR/static_kernel_install_cache}"
 NUM_GPU_BLOCKS_OVERRIDE="${NUM_GPU_BLOCKS_OVERRIDE:-}"
 if [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ]; then
   [[ "$NUM_GPU_BLOCKS_OVERRIDE" =~ ^[0-9]+$ ]] || { echo "FATAL: NUM_GPU_BLOCKS_OVERRIDE=$NUM_GPU_BLOCKS_OVERRIDE（应为正整数）" >&2; exit 2; }
@@ -170,7 +171,7 @@ mkdir -p "$LOG_DIR/logs/ascend_plog" "$LOG_DIR/logs/ascend_npulog" \
          "$LOG_DIR/run" "$PYCACHE_DIR" \
          "$CACHE_DIR/vllm_cache" "$CACHE_DIR/kernel_meta" \
          "$TRITON_CACHE_DIR" "$NUMBA_CACHE_DIR" \
-         "$STATIC_KERNEL_CACHE_DIR"
+         "$STATIC_KERNEL_CACHE_DIR" "$STATIC_KERNEL_INSTALL_CACHE_DIR"
 LOG="$LOG_DIR/logs/server-$(date '+%Y%m%d-%H%M%S').log"
 
 # ---- 已有一个吃 8 卡的容器就别重复起 -------------------------------------
@@ -557,6 +558,7 @@ RUN_ARGS=(
   -v "$LOG_DIR/logs/ascend_plog:/root/ascend:rw"
   -v "$LOG_DIR/logs/ascend_npulog:/var/log/npu:rw"
   -v "$STATIC_KERNEL_CACHE_DIR:/workspace/static_kernel_compile_outputs:rw"
+  -v "$STATIC_KERNEL_INSTALL_CACHE_DIR:/workspace/static_kernel_install_cache:rw"
   -v "$CACHE_DIR/kernel_meta:/workspace/kernel_meta:rw"
   -v "$CACHE_DIR/vllm_cache:/root/.cache/vllm:rw"
   -v "$TRITON_CACHE_DIR:/root/.triton:rw"
