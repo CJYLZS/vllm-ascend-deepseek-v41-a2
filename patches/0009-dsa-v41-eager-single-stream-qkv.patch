@@ -1,0 +1,22 @@
+From: vllm-ascend-deepseek-v41-a2 <local@patch>
+Subject: [PATCH] perf(dsa-v41): bypass _multistream_qkv in eager prefill to reduce Host overhead
+
+_multistream_qkv issues multiple NPU stream switches and event record/wait calls per layer,
+which is zero-cost under ACLGraph replay but adds significant Host scheduling overhead in eager prefill.
+Restrict _multistream_qkv to graph capture (`torch.npu.is_current_stream_capturing()`), falling back
+to the single-stream projection path during eager execution.
+Measured on 106.2 (bench_pd_mix.py): W2 cold-prefill during_itl mean -21.6% (298.5 -> 233.9 ms),
+W1 max ITL -81 ms (543 -> 462 ms).
+
+---
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -475,7 +475,7 @@
+             if hidden_states.shape[0]
+             else (None, None)
+         )
+-        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
++        if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap and torch.npu.is_current_stream_capturing():
+             q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+         else:
+             if hidden_states.shape[0]:
