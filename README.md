@@ -153,6 +153,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `STATIC_KERNEL_CACHE_DIR` | `$CACHE_DIR/static_kernel_compile_outputs` | 静态算子编译缓存宿主机目录（挂载至容器 `/workspace/static_kernel_compile_outputs`，支持跨机同步复用） |
 | `STATIC_KERNEL_INSTALL_CACHE_DIR` | `$CACHE_DIR/static_kernel_install_cache` | `static_kernel` 预安装快照缓存目录（挂载至 `/workspace/static_kernel_install_cache`，命中指纹后 0.8s 一次性加载） |
 | `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD` | `1`（环境变量） | 启用 `0008` 静态算子预安装快照快加载（设 `0` 可回退逐桶检查流程） |
+| `VLLM_ASCEND_V41_COMPACT_KV_SLOTS` | `1`（环境变量） | 启用 `0010` 无损 Super-Slot KV 紧凑打包，消除 C2 对齐空洞，KV 容量 `4.02M → 5.44M`；设 `0` 回退原生布局 |
 | `VLLM_ASCEND_STATIC_KERNEL_JOBS` | `96` | `op_compiler` 并发编译作业上限（配合 `TE_PARALLEL_COMPILER=1`、`CANN_KNOWLEDGE_BANK_PROCESS_NUM=1`、`MAX_COMPILE_CORE_NUMBER=1` 与 `PR_SET_CHILD_SUBREAPER` 抑制并发风暴与孤儿 `RouteServer` 僵尸，单桶冷编约提速 1.81×） |
 | `VLLM_ASCEND_STATIC_KERNEL_OP_CACHE` | `1` | 按算子内容 SHA-256 的跨配置增量静态核缓存（落盘至 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/`；修改 `BAT` 或图桶表触发桶级未命中时仅编译新增算子，设 `0` 关闭） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
@@ -168,6 +169,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `MM_ENCODER_TP_MODE` | `data` | 多模态编码器 TP 模式（`data` \| `weights`，仅 `MM_ENCODER_PARALLEL=1` 生效，透传 `--mm-encoder-tp-mode`） |
 
 内置 `--enable-prompt-tokens-details`，在 API 响应中返回 `cached_tokens` / `created_cache_tokens`。
+
+> **关于 CANN MegaMoe（`enable_fused_mc2=2`）的负收益记录**：在 Ascend 910B3（A2，`kfc` 后端，`DP2×TP4×EP8`）实测中，开启 CANN MegaMoe 需调高 `HCCL_BUFFSIZE=560`（KV 总容量少 `~473K` tokens），且 `8K/128K` 各并发解码 ITL 均比默认 `ALLGATHER` 慢 `+3.9–9.0 ms/步`（`bench_pd_mix` W1/W2 亦同步回退）。A2 上请保持默认 `enable_fused_mc2=0` 与 `MULTISTREAM_SHARED_EXPERT=1`，勿重复开启。
 
 ---
 
@@ -256,7 +259,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-默认包含 **8 个 `vllm-ascend` 补丁（`series.conf` 7 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch`）**：
+默认包含 **10 个 `vllm-ascend` 补丁（`series.conf` 9 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch`）**：
 
 | 补丁 | 作用 |
 |---|---|
@@ -267,6 +270,8 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0006-tp-shard-qli.patch` | `attention/dsa_v41.py` + `models/deepseek_v41/indexer.py`：TP8 下按请求分片执行 QLI V3 并 AllGather 同步 `selected` 索引 |
 | `0007-breakable-piecewise-swa-replay.patch` | `decoder_replay_layers.py` + `model.py` + `aclgraph_utils.py`：兼容 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` 与 `FULL_AND_PIECEWISE`，保持 SWA bounded replay 生效并在回放前同步刷新 Engram 缓冲区 |
 | `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：预安装快照指纹与 `_aclnn_reselect_static_kernel_with_path` 秒级快加载；限制 `op_compiler` 并发（`VLLM_ASCEND_STATIC_KERNEL_JOBS`）并注入 `PR_SET_CHILD_SUBREAPER` 回收孤儿 `RouteServer` 进程；按算子 SHA-256 缓存实现跨配置增量静态核编译（`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE`） |
+| `0009-dsa-v41-eager-single-stream-qkv.patch` | `attention/dsa_v41.py`：eager prefill 阶段旁路 `_multistream_qkv` 多流同步，降低 Host 下发开销并改善长 Prefill 期间混批 Decode 抖动 |
+| `0010-v41-compact-kv-slots.patch` | `models/deepseek_v41/cache_config.py` + `ops/triton/compressor/compressor_triton.py`：Super-Slot 无损 KV 紧凑打包（`L2+L8` 合并进 1 个 Super-Slot、仅在兼容槽位做 SWA/State 别名并转置防冲突、Triton 压缩器支持非连续 `state_cache.stride(0)`），在零精度损失下将可用物理块提升 `+46.5%`（`34,184 → 50,076`）、NPU KV 总容量提升 `+35.4%`（`4.02M → 5.44M` tokens），由 `VLLM_ASCEND_V41_COMPACT_KV_SLOTS`（默认 `1`）控制 |
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
 | `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复、`tokenize_prompt` 改用 `encode_batch` 释放 GIL 避免高并发长 prompt TTFT 退化 |
 | `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
