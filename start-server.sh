@@ -115,6 +115,15 @@ TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$CACHE_DIR/triton}"
 NUMBA_CACHE_DIR="${NUMBA_CACHE_DIR:-$CACHE_DIR/numba}"
 STATIC_KERNEL_CACHE_DIR="${STATIC_KERNEL_CACHE_DIR:-$CACHE_DIR/static_kernel_compile_outputs}"
 STATIC_KERNEL_INSTALL_CACHE_DIR="${STATIC_KERNEL_INSTALL_CACHE_DIR:-$CACHE_DIR/static_kernel_install_cache}"
+# Super-Slot 无损 KV 紧凑打包（0010，默认开）与长 KV int8 量化（0011，默认 nope448_int8）。
+VLLM_ASCEND_V41_COMPACT_KV_SLOTS="${VLLM_ASCEND_V41_COMPACT_KV_SLOTS:-1}"
+VLLM_ASCEND_V41_LONG_KV_QUANT="${VLLM_ASCEND_V41_LONG_KV_QUANT:-nope448_int8}"
+case "${VLLM_ASCEND_V41_LONG_KV_QUANT,,}" in
+  ""|0|false|off|none|bf16) VLLM_ASCEND_V41_LONG_KV_QUANT="none" ;;
+  nope448_int8) VLLM_ASCEND_V41_LONG_KV_QUANT="nope448_int8" ;;
+  *) echo "FATAL: VLLM_ASCEND_V41_LONG_KV_QUANT=$VLLM_ASCEND_V41_LONG_KV_QUANT（应为 nope448_int8 或 off/none）" >&2; exit 2 ;;
+esac
+CUSTOM_OPP_DIR="${CUSTOM_OPP_DIR:-$SRC_DIR/custom_opp_smla_kv8}"
 NUM_GPU_BLOCKS_OVERRIDE="${NUM_GPU_BLOCKS_OVERRIDE:-}"
 if [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ]; then
   [[ "$NUM_GPU_BLOCKS_OVERRIDE" =~ ^[0-9]+$ ]] || { echo "FATAL: NUM_GPU_BLOCKS_OVERRIDE=$NUM_GPU_BLOCKS_OVERRIDE（应为正整数）" >&2; exit 2; }
@@ -452,6 +461,54 @@ if [ -n "$missing" ]; then
 fi
 fi   # DRY_RUN_SKIP_TREE
 
+# ---- 自定义 OPP 算子缓存（0011 nope448_int8 SMLA 解量化核）----------------
+OPP_MOUNTS=()
+OPP_ENVS=(-e "VLLM_ASCEND_V41_LONG_KV_QUANT=${VLLM_ASCEND_V41_LONG_KV_QUANT}")
+if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ]; then
+  if [ -n "${VLLM_ASCEND_CUSTOM_OPP_OVERRIDE_PATH:-}" ]; then
+    OPP_ENVS+=(-e "VLLM_ASCEND_CUSTOM_OPP_OVERRIDE_PATH=${VLLM_ASCEND_CUSTOM_OPP_OVERRIDE_PATH}")
+  elif [ "${DRY_RUN_SKIP_TREE:-0}" != "1" ]; then
+    want_opp_fp=$({
+      printf 'image=%s\n' "$(image_identity)"
+      find "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla" -type f | sort | xargs sha256sum
+    } | sha256sum | cut -d' ' -f1)
+    if [ ! -f "$CUSTOM_OPP_DIR/.opp-fingerprint" ]        || [ "$(cat "$CUSTOM_OPP_DIR/.opp-fingerprint" 2>/dev/null || true)" != "$want_opp_fp" ]        || [ ! -d "$CUSTOM_OPP_DIR/vendors/custom_transformer/op_impl" ]; then
+      if [ "${DRY_RUN:-0}" = "1" ]; then
+        echo "[start] DRY_RUN=1：需要编译 0011 自定义 SMLA OPP -> $CUSTOM_OPP_DIR（跳过落盘）" >&2
+      else
+        echo "[start] 编译 0011 自定义 SMLA OPP -> $CUSTOM_OPP_DIR（首次约 2~3 min，后续命中指纹复用）"
+        mkdir -p "$CUSTOM_OPP_DIR"
+        docker run --rm --entrypoint bash \
+          -e CMAKE_BUILD_PARALLEL_LEVEL="${OPP_BUILD_JOBS:-64}" \
+          -v "$SRC_DIR/vllm-ascend/csrc:/src_csrc:ro" \
+          -v "$CUSTOM_OPP_DIR:/out:rw" \
+          "$IMAGE" -lc '
+            set -euo pipefail
+            if [ -n "${ASCEND_HOME_PATH:-}" ] && [ -f "${ASCEND_HOME_PATH}/bin/setenv.bash" ]; then
+              source "${ASCEND_HOME_PATH}/bin/setenv.bash" || true
+            fi
+            rm -rf /tmp/smla_build
+            mkdir -p /tmp/smla_build
+            cp -a /src_csrc /tmp/smla_build/csrc
+            cd /tmp/smla_build/csrc
+            ./build.sh --pkg --soc=ascend910b --ops=sparse_flash_mla --vendor_name=custom
+            rm -rf /out/vendors
+            ./build_out/cann-ops-transformer-custom_linux-aarch64.run --install-path=/out
+            chmod -R a+rX /out
+          '
+        printf '%s\n' "$want_opp_fp" > "$CUSTOM_OPP_DIR/.opp-fingerprint"
+      fi
+    else
+      echo "[start] 复用已编译 SMLA OPP：$CUSTOM_OPP_DIR（${want_opp_fp:0:12}）"
+    fi
+    OPP_MOUNTS+=(-v "$CUSTOM_OPP_DIR:/workspace/custom_opp_smla_kv8:ro")
+    OPP_ENVS+=(-e "VLLM_ASCEND_CUSTOM_OPP_OVERRIDE_PATH=/workspace/custom_opp_smla_kv8/vendors/custom_transformer")
+  else
+    OPP_MOUNTS+=(-v "$CUSTOM_OPP_DIR:/workspace/custom_opp_smla_kv8:ro")
+    OPP_ENVS+=(-e "VLLM_ASCEND_CUSTOM_OPP_OVERRIDE_PATH=/workspace/custom_opp_smla_kv8/vendors/custom_transformer")
+  fi
+fi
+
 PGO_MOUNTS=()
 PGO_DEST_EFF=""          # 预置：PREPARE_ONLY 的收尾行会引用它（set -u）
 if [ -n "$PGO_SO" ]; then
@@ -542,11 +599,13 @@ RUN_ARGS=(
   -e MAX_COMPILE_CORE_NUMBER="${MAX_COMPILE_CORE_NUMBER:-1}"
   -e VLLM_ASCEND_STATIC_KERNEL_JOBS="${VLLM_ASCEND_STATIC_KERNEL_JOBS:-96}"
   -e VLLM_ASCEND_STATIC_KERNEL_OP_CACHE="${VLLM_ASCEND_STATIC_KERNEL_OP_CACHE:-1}"
-  -e VLLM_ASCEND_V41_COMPACT_KV_SLOTS="${VLLM_ASCEND_V41_COMPACT_KV_SLOTS:-1}"
+  -e VLLM_ASCEND_V41_COMPACT_KV_SLOTS="${VLLM_ASCEND_V41_COMPACT_KV_SLOTS}"
+  "${OPP_ENVS[@]}"
   ${JEMALLOC_EFF:+-e LD_PRELOAD=$JEMALLOC_EFF}
   "${PASSTHRU_ENVS[@]}"
   "${KV_ENVS[@]}"
   "${FEATURE_ENVS[@]}"
+  "${OPP_MOUNTS[@]}"
   "${PGO_MOUNTS[@]}"
   -v /usr/local/dcmi:/usr/local/dcmi:ro
   -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro

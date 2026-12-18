@@ -154,6 +154,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `STATIC_KERNEL_INSTALL_CACHE_DIR` | `$CACHE_DIR/static_kernel_install_cache` | `static_kernel` 预安装快照缓存目录（挂载至 `/workspace/static_kernel_install_cache`，命中指纹后 0.8s 一次性加载） |
 | `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD` | `1`（环境变量） | 启用 `0008` 静态算子预安装快照快加载（设 `0` 可回退逐桶检查流程） |
 | `VLLM_ASCEND_V41_COMPACT_KV_SLOTS` | `1`（环境变量） | 启用 `0010` 无损 Super-Slot KV 紧凑打包，消除 C2 对齐空洞，KV 容量 `4.02M → 5.44M`；设 `0` 回退原生布局 |
+| `VLLM_ASCEND_V41_LONG_KV_QUANT` | `nope448_int8` | 启用 `0011` 长 KV NoPE-448 per-token 对称 `int8` + RoPE-64 BF16 量化压缩，KV 总容量进一步提升至 `7.37M` tokens（`7.03x @ 1M`）；设 `off` / `none` 回退 `0010` 无损 BF16 |
+| `CUSTOM_OPP_DIR` | `$SRC_DIR/custom_opp_smla_kv8` | `0011` 自定义 `sparse_flash_mla` AscendC OPP 缓存目录；首次按镜像 ID 与算子源码指纹自动编译并落盘缓存，后续重启直接挂载复用 |
 | `VLLM_ASCEND_STATIC_KERNEL_JOBS` | `96` | `op_compiler` 并发编译作业上限（配合 `TE_PARALLEL_COMPILER=1`、`CANN_KNOWLEDGE_BANK_PROCESS_NUM=1`、`MAX_COMPILE_CORE_NUMBER=1` 与 `PR_SET_CHILD_SUBREAPER` 抑制并发风暴与孤儿 `RouteServer` 僵尸，单桶冷编约提速 1.81×） |
 | `VLLM_ASCEND_STATIC_KERNEL_OP_CACHE` | `1` | 按算子内容 SHA-256 的跨配置增量静态核缓存（落盘至 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/`；修改 `BAT` 或图桶表触发桶级未命中时仅编译新增算子，设 `0` 关闭） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
@@ -259,7 +261,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-默认包含 **10 个 `vllm-ascend` 补丁（`series.conf` 9 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch`）**：
+默认包含 **11 个 `vllm-ascend` 补丁（`series.conf` 10 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch`）**：
 
 | 补丁 | 作用 |
 |---|---|
@@ -272,6 +274,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：预安装快照指纹与 `_aclnn_reselect_static_kernel_with_path` 秒级快加载；限制 `op_compiler` 并发（`VLLM_ASCEND_STATIC_KERNEL_JOBS`）并注入 `PR_SET_CHILD_SUBREAPER` 回收孤儿 `RouteServer` 进程；按算子 SHA-256 缓存实现跨配置增量静态核编译（`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE`） |
 | `0009-dsa-v41-eager-single-stream-qkv.patch` | `attention/dsa_v41.py`：eager prefill 阶段旁路 `_multistream_qkv` 多流同步，降低 Host 下发开销并改善长 Prefill 期间混批 Decode 抖动 |
 | `0010-v41-compact-kv-slots.patch` | `models/deepseek_v41/cache_config.py` + `ops/triton/compressor/compressor_triton.py`：Super-Slot 无损 KV 紧凑打包（`L2+L8` 合并进 1 个 Super-Slot、仅在兼容槽位做 SWA/State 别名并转置防冲突、Triton 压缩器支持非连续 `state_cache.stride(0)`），在零精度损失下将可用物理块提升 `+46.5%`（`34,184 → 50,076`）、NPU KV 总容量提升 `+35.4%`（`4.02M → 5.44M` tokens），由 `VLLM_ASCEND_V41_COMPACT_KV_SLOTS`（默认 `1`）控制 |
+| `0011-v41-long-kv-int8.patch` | `cache_config.py` + `dsa_v41.py` + `pack_long_kv_int8.py` + `patch_attn_utils.py` + `utils.py` + `envs.py` + `static_kernel.py` + `csrc/attention/sparse_flash_mla`：长 KV `nope448_int8` 存储压缩（608B/head）、AscendC SMLA OPP 核内解量化、融合 Triton 量化写缓存、C2 `common_v41_metadata` bundle 复用修复、同物理规格 SWA/State `AttentionGroup` 合并与 `0008` 快照指纹扩展；NPU KV 容量从 `5.44M → 7.37M` tokens（`7.03x @ 1M`，`num_blocks=67,793`），精度门禁通过（3-pass PPL `+0.021%`，Needle `15/15`，BoolQ `20/20`，Math `10/10`），由 `VLLM_ASCEND_V41_LONG_KV_QUANT`（默认 `nope448_int8`）控制 |
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
 | `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复、`tokenize_prompt` 改用 `encode_batch` 释放 GIL 避免高并发长 prompt TTFT 退化 |
 | `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
