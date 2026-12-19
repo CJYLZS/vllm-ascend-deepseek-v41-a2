@@ -125,10 +125,19 @@ case "${VLLM_ASCEND_V41_LONG_KV_QUANT,,}" in
   *) echo "FATAL: VLLM_ASCEND_V41_LONG_KV_QUANT=$VLLM_ASCEND_V41_LONG_KV_QUANT（应为 nope448_int8 或 off/none）" >&2; exit 2 ;;
 esac
 CUSTOM_OPP_DIR="${CUSTOM_OPP_DIR:-$SRC_DIR/custom_opp_smla_kv8}"
-NUM_GPU_BLOCKS_OVERRIDE="${NUM_GPU_BLOCKS_OVERRIDE:-}"
-if [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ]; then
-  [[ "$NUM_GPU_BLOCKS_OVERRIDE" =~ ^[0-9]+$ ]] || { echo "FATAL: NUM_GPU_BLOCKS_OVERRIDE=$NUM_GPU_BLOCKS_OVERRIDE（应为正整数）" >&2; exit 2; }
+# 默认在 nope448_int8 + 0010 紧凑打包（默认模式）下固定 67793 块，消除动态 profiling ±1–2 block 抖动
+# 导致的 static_kernel 快照未命中；传 NUM_GPU_BLOCKS_OVERRIDE=0 或 auto 可回退动态 profiling。
+if [ "${NUM_GPU_BLOCKS_OVERRIDE+set}" != "set" ]; then
+  if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ] && [ "$VLLM_ASCEND_V41_COMPACT_KV_SLOTS" = "1" ]; then
+    NUM_GPU_BLOCKS_OVERRIDE="67793"
+  else
+    NUM_GPU_BLOCKS_OVERRIDE=""
+  fi
 fi
+case "${NUM_GPU_BLOCKS_OVERRIDE,,}" in
+  ""|0|auto|off|none) NUM_GPU_BLOCKS_OVERRIDE="" ;;
+  *) [[ "$NUM_GPU_BLOCKS_OVERRIDE" =~ ^[1-9][0-9]*$ ]] || { echo "FATAL: NUM_GPU_BLOCKS_OVERRIDE=$NUM_GPU_BLOCKS_OVERRIDE（应为正整数或 0/auto）" >&2; exit 2; } ;;
+esac
 IMAGE="$IMAGE"; export IMAGE MODEL
 
 # ---- KV 外部池（可选；KV_OFFLOAD=1 才启用）--------------------------------

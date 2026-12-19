@@ -9,7 +9,7 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8` + `0010` Super-Slot 紧凑打包 + `0011` 长 KV `nope448_int8` 量化 + `0012` 批量 SWA 下发，
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8` + `0010` Super-Slot 紧凑打包 + `0011` 长 KV `nope448_int8` 量化 + `0012` 批量 SWA 下发 + `vllm-ttft-cpu-opt.patch`（`DecodeStream` 32-token 窗口 / `validate_token_ids` C 级快路径 / `array('i')` 零拷贝 SHA-256 block hash），
 `max_model_len=1048576`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
@@ -18,23 +18,23 @@
 
 | 并发 | 1 | 4 | 8 | 16 | 32 |
 |---|---|---|---|---|---|
-| **每步 ITL (ms)** | **23.43** | **29.65** | **34.79** | **41.47** | **56.39** |
+| **每步 ITL (ms)** | **23.21** | **29.46** | **35.36** | **42.41** | **55.63** |
 | BF16 基线 ITL (ms) | 23.15 | 29.44 | 34.28 | 41.50 | — |
-| 单流吞吐 (tok/s/流) | 123.5 | 136.8 | 87.5 | 74.8 | 55.0 |
-| 聚合吞吐 (tok/s) | 123.5 | 547.0 | 699.7 | 1196.6 | 1759.6 |
-| A_spec | 2.96 | 4.60 | 4.06 | 4.03 | 4.11 |
-| TTFT 中位数 (s) | **0.185** | **0.366** | **0.590** | **0.620** | **0.977** |
+| 单流吞吐 (tok/s/流) | 204.6 | 152.7 | 91.6 | 72.9 | 54.5 |
+| 聚合吞吐 (tok/s) | 204.6 | 610.7 | 732.6 | 1167.1 | 1742.6 |
+| A_spec | 4.88 | 4.85 | 4.03 | 3.98 | 4.17 |
+| TTFT 中位数 (s) | **0.184** | **0.379** | **0.556** | **0.666** | **0.773** |
 
 **128K prompt → 1024 输出**（prefix cache 预热）：
 
 | 并发 | 1 | 4 | 8 | 16 | 32 |
 |---|---|---|---|---|---|
-| **每步 ITL (ms)** | **23.78** | **29.72** | **37.00** | **45.40** | **60.58** |
+| **每步 ITL (ms)** | **23.81** | **29.91** | **36.11** | **45.58** | **61.30** |
 | BF16 基线 ITL (ms) | 23.66 | 29.56 | 35.70 | 45.58 | — |
-| 单流吞吐 (tok/s/流) | 184.9 | 135.8 | 76.0 | 56.4 | 41.5 |
-| 聚合吞吐 (tok/s) | 184.9 | 543.0 | 607.8 | 901.8 | 1327.4 |
-| A_spec | 4.96 | 4.75 | 3.61 | 3.54 | 3.69 |
-| TTFT 中位数 (s) | **0.748** | **1.169** | **1.797** | **2.265** | **3.714** |
+| 单流吞吐 (tok/s/流) | 144.7 | 124.4 | 84.4 | 57.0 | 42.4 |
+| 聚合吞吐 (tok/s) | 144.7 | 497.5 | 675.1 | 911.6 | 1357.5 |
+| A_spec | 3.78 | 4.57 | 4.16 | 3.83 | 3.71 |
+| TTFT 中位数 (s) | **0.612** | **0.851** | **1.184** | **1.829** | **2.497** |
 
 - **HBM KV 容量**：**7,369,491 tokens**（并发 **7.03x @ 1M**，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`；相对未量化原生 BF16 基线 `4,018,894 tokens / 3.83x` 提升 **+83.4%**，相对 `0010` 无损紧凑打包 `5.44M` 再提升 **+35.4%**；设 `VLLM_ASCEND_V41_LONG_KV_QUANT=none` 可回退 `0010` 无损 BF16）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
@@ -116,7 +116,7 @@ KV_OFFLOAD=1 \
 SRC_DIR=/var/cache/dsv41/tree-v0340 \
 CACHE_DIR=/var/cache/dsv41/dsv41 \
 PYCACHE_DIR=/var/cache/dsv41/dsv41/pycache \
-NUM_GPU_BLOCKS_OVERRIDE=34184 \
+NUM_GPU_BLOCKS_OVERRIDE=67793 \
 FORCE=1 bash start-server.sh
 ```
 
@@ -158,7 +158,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `STATIC_KERNEL` | `1` | 静态算子编译优化（`enable_static_kernel=true`，首次冷编译，后续重启复用缓存） |
 | `SUPER_KERNEL` | `0` | 显式关闭 `enable_super_kernel`（避免 `enable_static_kernel=true` 自动开启导致每个 FULL 图 ~8 分钟不可缓存优化） |
 | `SRC_DIR` | `${BASE_TREE:-$HERE/tree}` | 打补丁后的源码树目录（本分支默认为 `tree-v0340`；NFS 共享仓库或多机并行重启时建议改到本地盘如 `/var/cache/dsv41/tree-v0340`） |
-| `NUM_GPU_BLOCKS_OVERRIDE` | 未设置 | 可选固定 KV block 数（如 `34184`），用于消除 `GPU_UTIL` 动态 profiling 的 ±1–2 block 抖动导致的 `static_kernel` 缓存失效 |
+| `NUM_GPU_BLOCKS_OVERRIDE` | `67793` | 默认在 `nope448_int8` + `0010` 模式下固定 `67793` 块，消除 `GPU_UTIL` 动态 profiling 的 ±1–2 block 抖动导致的 `static_kernel` 缓存失效；设 `0` 或 `auto` 可回退动态 profiling，关闭 `nope448_int8` 时自动回退动态 profiling |
 | `CACHE_DIR` | `$LOG_DIR/cache` | 编译与运行缓存根目录（含 `vllm_cache`、`kernel_meta`；建议指向本机 SSD 如 `/var/cache/dsv41/<name>`） |
 | `PYCACHE_DIR` | `$LOG_DIR/run/pycache` | Python `.pyc` 缓存宿主机目录（挂载至 `/workspace/run/pycache`，放本地盘可缩短导入与热启动） |
 | `TRITON_CACHE_DIR` | `$CACHE_DIR/triton` | Triton JIT 编译缓存宿主机目录（挂载至 `/root/.triton`，消除重启后首请求 JIT 编译卡顿） |
