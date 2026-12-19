@@ -9,40 +9,42 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8`，
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8` + `0010` Super-Slot 紧凑打包 + `0011` 长 KV `nope448_int8` 量化 + `0012` 批量 SWA 下发，
 `max_model_len=1048576`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
 
 **8K prompt → 1024 输出**：
 
-| 并发 | 1 | 4 | 8 | 16 |
-|---|---|---|---|---|
-| **每步 ITL (ms)** | **23.15** | **29.44** | **34.28** | **41.50** |
-| 单流吞吐 (tok/s/流) | 212.5 | 151.4 | 127.3 | 75.0 |
-| 聚合吞吐 (tok/s) | 212.5 | 605.5 | 1018.2 | 1199.5 |
-| A_spec | 5.13 | 4.95 | 4.80 | 4.21 |
-| TTFT 中位数 (s) | **0.200** | **0.449** | **0.634** | **0.751** |
+| 并发 | 1 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|
+| **每步 ITL (ms)** | **23.43** | **29.65** | **34.79** | **41.47** | **56.39** |
+| BF16 基线 ITL (ms) | 23.15 | 29.44 | 34.28 | 41.50 | — |
+| 单流吞吐 (tok/s/流) | 123.5 | 136.8 | 87.5 | 74.8 | 55.0 |
+| 聚合吞吐 (tok/s) | 123.5 | 547.0 | 699.7 | 1196.6 | 1759.6 |
+| A_spec | 2.96 | 4.60 | 4.06 | 4.03 | 4.11 |
+| TTFT 中位数 (s) | **0.185** | **0.366** | **0.590** | **0.620** | **0.977** |
 
 **128K prompt → 1024 输出**（prefix cache 预热）：
 
-| 并发 | 1 | 4 | 8 | 16 |
-|---|---|---|---|---|
-| **每步 ITL (ms)** | **23.66** | **29.56** | **35.70** | **45.58** |
-| 单流吞吐 (tok/s/流) | 185.6 | 100.0 | 74.0 | 57.6 |
-| 聚合吞吐 (tok/s) | 185.6 | 400.2 | 592.4 | 921.7 |
-| A_spec | 4.89 | 3.76 | 3.60 | 3.51 |
-| TTFT 中位数 (s) | **0.692** | **1.012** | **1.561** | **1.800** |
+| 并发 | 1 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|
+| **每步 ITL (ms)** | **23.78** | **29.72** | **37.00** | **45.40** | **60.58** |
+| BF16 基线 ITL (ms) | 23.66 | 29.56 | 35.70 | 45.58 | — |
+| 单流吞吐 (tok/s/流) | 184.9 | 135.8 | 76.0 | 56.4 | 41.5 |
+| 聚合吞吐 (tok/s) | 184.9 | 543.0 | 607.8 | 901.8 | 1327.4 |
+| A_spec | 4.96 | 4.75 | 3.61 | 3.54 | 3.69 |
+| TTFT 中位数 (s) | **0.748** | **1.169** | **1.797** | **2.265** | **3.714** |
 
-- **HBM KV 容量**：**4,018,894 tokens**（并发 3.83x @ 1M，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`，实测峰值 HBM 64,383 / 65,536 MB、余量约 1.15 GiB；若无需 prefill 进图，设 `CUDAGRAPH_MODE=FULL_DECODE_ONLY` 可多留约 135K KV tokens）
+- **HBM KV 容量**：**7,369,491 tokens**（并发 **7.03x @ 1M**，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`；相对未量化原生 BF16 基线 `4,018,894 tokens / 3.83x` 提升 **+83.4%**，相对 `0010` 无损紧凑打包 `5.44M` 再提升 **+35.4%**；设 `VLLM_ASCEND_V41_LONG_KV_QUANT=none` 可回退 `0010` 无损 BF16）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
 - **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
 
 ```bash
 # 8K -> 1024
-python3 bench/bench.py --prompt-tokens 8192   --out-tokens 1024 --conc 1,4,8,16 --reps 3
+python3 bench/bench.py --prompt-tokens 8192   --out-tokens 1024 --conc 1,4,8,16,32 --reps 3
 # 128K -> 1024
-python3 bench/bench.py --prompt-tokens 131072 --out-tokens 1024 --conc 1,4,8,16 --reps 3
+python3 bench/bench.py --prompt-tokens 131072 --out-tokens 1024 --conc 1,4,8,16,32 --reps 3
 ```
 
 ### 长 KV 量化（`0011 nope448_int8`）精度评测
