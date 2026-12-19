@@ -1,5 +1,5 @@
 diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/models/deepseek_v41/engram/layer.py
-index c2f4a5b..a17d122 100644
+index 9b5a12b7a..5566d76ed 100644
 --- a/vllm_ascend/models/deepseek_v41/engram/layer.py
 +++ b/vllm_ascend/models/deepseek_v41/engram/layer.py
 @@ -6,8 +6,15 @@
@@ -85,7 +85,7 @@ index c2f4a5b..a17d122 100644
              profile = get_current_hardware_profile()
              if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):
 diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
-index dc9be85..49bae0f 100644
+index 5cf0029d4..a574d373f 100644
 --- a/vllm_ascend/models/deepseek_v41/indexer.py
 +++ b/vllm_ascend/models/deepseek_v41/indexer.py
 @@ -2,6 +2,8 @@
@@ -130,7 +130,7 @@ index dc9be85..49bae0f 100644
          topk = self.index_topk
          if query.shape[0] == 0:
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
-index bed99bd..7bb8c35 100644
+index 936ed0296..b2064b115 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
 @@ -8,6 +8,7 @@
@@ -184,7 +184,7 @@ index bed99bd..7bb8c35 100644
          self.expert_weights = []
  
 diff --git a/vllm_ascend/ops/fused_moe/token_dispatcher.py b/vllm_ascend/ops/fused_moe/token_dispatcher.py
-index 5403426..7c66f4f 100644
+index f7194cb09..39c02c4f3 100644
 --- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
 +++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
 @@ -20,6 +20,7 @@
@@ -305,7 +305,7 @@ index 5403426..7c66f4f 100644
              first_expert_idx = 0
              last_expert_idx = self.num_experts_local
 diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
-index ca39b4c..ef482a5 100644
+index fc213ad5d..bfd0bab9a 100644
 --- a/vllm_ascend/ops/rope_dsv4.py
 +++ b/vllm_ascend/ops/rope_dsv4.py
 @@ -9,6 +9,8 @@ import torch_npu
@@ -317,7 +317,7 @@ index ca39b4c..ef482a5 100644
  
  class RopeGlobalState:
      def __init__(self):
-@@ -155,6 +157,19 @@ def get_cos_and_sin_dsa(
+@@ -155,6 +157,21 @@ def get_cos_and_sin_dsa(
                  buf_cos, buf_sin = group_buffers
                  num_tokens = pos_tensor.size(0)
  
@@ -325,7 +325,9 @@ index ca39b4c..ef482a5 100644
 +                    # Experimental: avoid expanding one row index per rotary
 +                    # element. Keep writes in the same resident graph buffers,
 +                    # including each independent speculative draft slot.
-+                    indices = pos_tensor.to(torch.long)
++                    indices = (
++                        pos_tensor if pos_tensor.dtype in (torch.int32, torch.int64) else pos_tensor.to(torch.long)
++                    )
 +                    target_cos = buf_cos if draft_index is None else buf_cos[draft_index - 1]
 +                    target_sin = buf_sin if draft_index is None else buf_sin[draft_index - 1]
 +                    out_cos, out_sin = target_cos[:num_tokens], target_sin[:num_tokens]

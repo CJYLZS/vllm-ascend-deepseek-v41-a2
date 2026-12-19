@@ -222,11 +222,11 @@ index 69d5f9df8..30f475400 100644
                  DeviceMetadataStage.ATTENTION,
                  build_smla_metadata,
 diff --git a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py b/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
-index 0c4f4bea3..09252dc1e 100644
+index dbf7ea484..e0cb796ed 100644
 --- a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
 +++ b/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
-@@ -145,3 +145,116 @@ def build_packed_cache_slot_mapping(
-             NARROW_SLOTS=slots.dtype == torch.int32,
+@@ -133,3 +133,118 @@ def build_packed_cache_slot_mapping(
+             SLOTS_ARE_INT32=slots.dtype == torch.int32,
          )
      return coordinates_output, flat_output
 +@triton.jit(
@@ -255,9 +255,8 @@ index 0c4f4bea3..09252dc1e 100644
 +    flat_group_stride,
 +    PAGE_SIZE: tl.constexpr,
 +    BLOCK_SIZE: tl.constexpr,
-+    POW2_PAGE: tl.constexpr,
 +    PAGE_LOG2: tl.constexpr,
-+    NARROW_SLOTS: tl.constexpr,
++    SLOTS_ARE_INT32: tl.constexpr,
 +):
 +    tokens = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 +    g = tl.program_id(1)
@@ -268,32 +267,37 @@ index 0c4f4bea3..09252dc1e 100644
 +        mask=mask,
 +        other=-1,
 +    )
-+    if NARROW_SLOTS:
++    if SLOTS_ARE_INT32 and PAGE_LOG2 >= 0:
 +        slots = slots.to(tl.int32)
-+        request_end = tl.load(
-+            query_start_loc_ptr + num_actual_reqs * query_start_stride
-+        ).to(tl.int32)
-+        num_actual_tokens32 = num_actual_tokens.to(tl.int32)
-+        valid_end = tl.minimum(request_end, num_actual_tokens32)
 +    else:
 +        slots = slots.to(tl.int64)
-+        request_end = tl.load(
-+            query_start_loc_ptr + num_actual_reqs * query_start_stride
-+        ).to(tl.int64)
-+        valid_end = tl.minimum(request_end, num_actual_tokens)
++    request_end = tl.load(query_start_loc_ptr + num_actual_reqs * query_start_stride).to(tl.int32)
++    valid_end = tl.minimum(request_end, tl.cast(num_actual_tokens, tl.int32))
 +    valid = mask & (tokens < valid_end) & (slots >= 0)
 +    physical = slots
 +    safe_physical = tl.maximum(physical, 0)
-+    if POW2_PAGE:
++    if PAGE_LOG2 >= 0:
 +        pages = tl.where(valid, safe_physical >> PAGE_LOG2, -1)
 +        rows = tl.where(valid, safe_physical & (PAGE_SIZE - 1), -1)
 +    else:
 +        pages = tl.where(valid, safe_physical // PAGE_SIZE, -1)
 +        rows = tl.where(valid, safe_physical % PAGE_SIZE, -1)
 +    flat_slots = tl.where(valid, physical, -1)
-+    tl.store(flat_slots_ptr + g * flat_group_stride + tokens, flat_slots, mask=mask)
-+    tl.store(coordinates_ptr + g * coords_group_stride + tokens * 2, pages, mask=mask)
-+    tl.store(coordinates_ptr + g * coords_group_stride + tokens * 2 + 1, rows, mask=mask)
++    tl.store(
++        flat_slots_ptr + g * flat_group_stride + tokens,
++        flat_slots.to(flat_slots_ptr.dtype.element_ty),
++        mask=mask,
++    )
++    tl.store(
++        coordinates_ptr + g * coords_group_stride + tokens * 2,
++        pages.to(coordinates_ptr.dtype.element_ty),
++        mask=mask,
++    )
++    tl.store(
++        coordinates_ptr + g * coords_group_stride + tokens * 2 + 1,
++        rows.to(coordinates_ptr.dtype.element_ty),
++        mask=mask,
++    )
 +
 +
 +def build_packed_cache_slot_mapping_batched(
@@ -320,7 +324,6 @@ index 0c4f4bea3..09252dc1e 100644
 +    num_groups = int(group_indices.numel())
 +    if num_tokens > 0 and num_groups > 0:
 +        block_size = 256
-+        pow2_page = _is_pow2(page_size)
 +        _build_packed_cache_slot_mapping_batched_kernel[(triton.cdiv(num_tokens, block_size), num_groups)](
 +            slots,
 +            group_indices,
@@ -337,9 +340,8 @@ index 0c4f4bea3..09252dc1e 100644
 +            int(flat_output.stride(0)),
 +            PAGE_SIZE=page_size,
 +            BLOCK_SIZE=block_size,
-+            POW2_PAGE=pow2_page,
-+            PAGE_LOG2=page_size.bit_length() - 1 if pow2_page else 0,
-+            NARROW_SLOTS=slots.dtype == torch.int32,
++            PAGE_LOG2=_page_log2(page_size),
++            SLOTS_ARE_INT32=slots.dtype == torch.int32,
 +        )
 +    return coordinates_output, flat_output
 diff --git a/vllm_ascend/ops/triton/spec_decode/dspark_swa_indices.py b/vllm_ascend/ops/triton/spec_decode/dspark_swa_indices.py
