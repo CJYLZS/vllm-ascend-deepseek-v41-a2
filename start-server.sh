@@ -63,11 +63,12 @@ SPEC_TOKENS="${SPEC_TOKENS:-5}"
 # 默认全开；任一功能出问题可单独关掉并重建树（start-server 会按指纹自动重建）。
 VLLM_1214_PATCH="${VLLM_1214_PATCH:-1}"       # 1: vllm-1214.patch; 0: 原 vllm.patch
 EC_PATCH="${EC_PATCH:-1}"                     # 1: 应用 vllm-ec.patch 并传 encoder env; 0: 不应用
+VLLM_TTFT_CPU_OPT_PATCH="${VLLM_TTFT_CPU_OPT_PATCH:-1}" # 1: 应用 vllm-ttft-cpu-opt.patch（DecodeStream 窗口 / validate_token_ids / block hash 快路径）; 0: 不应用
 MM_ENCODER_PARALLEL="${MM_ENCODER_PARALLEL:-1}" # 1: 应用 1001 mm-encoder 数据并行补丁; 0: 不应用
 MM_ENCODER_TP_MODE="${MM_ENCODER_TP_MODE:-data}" # data | weights（仅 MM_ENCODER_PARALLEL=1 时生效）
 ENCODER_CACHE_TOKENS="${ENCODER_CACHE_TOKENS:-32768}"
 ENCODER_COMPUTE_TOKENS="${ENCODER_COMPUTE_TOKENS:-0}"
-for _v in VLLM_1214_PATCH EC_PATCH MM_ENCODER_PARALLEL; do
+for _v in VLLM_1214_PATCH EC_PATCH MM_ENCODER_PARALLEL VLLM_TTFT_CPU_OPT_PATCH; do
   case "${!_v}" in 0|1) ;; *) echo "FATAL: $_v=${!_v}（应为 0/1）" >&2; exit 2 ;; esac
 done
 case "$MM_ENCODER_TP_MODE" in data|weights) ;; *) echo "FATAL: MM_ENCODER_TP_MODE=$MM_ENCODER_TP_MODE（应为 data/weights）" >&2; exit 2 ;; esac
@@ -270,8 +271,8 @@ series_fingerprint() {
   list=$(series_list)
   {
     printf 'image=%s\n' "$(image_identity)"
-    printf 'features=vllm_1214:%s,ec:%s,mm_parallel:%s\n' \
-      "$VLLM_1214_PATCH" "$EC_PATCH" "$MM_ENCODER_PARALLEL"
+    printf 'features=vllm_1214:%s,ec:%s,mm_parallel:%s,ttft_cpu_opt:%s\n' \
+      "$VLLM_1214_PATCH" "$EC_PATCH" "$MM_ENCODER_PARALLEL" "$VLLM_TTFT_CPU_OPT_PATCH"
     printf '%s\n' "$list"
     local f
     for f in $list; do
@@ -288,6 +289,9 @@ series_fingerprint() {
     fi
     if [ "$EC_PATCH" = "1" ]; then
       md5sum "$HERE/vllm-ec.patch" 2>/dev/null
+    fi
+    if [ "$VLLM_TTFT_CPU_OPT_PATCH" = "1" ]; then
+      md5sum "$HERE/vllm-ttft-cpu-opt.patch" 2>/dev/null
     fi
   } | md5sum | cut -d' ' -f1
 }
@@ -420,6 +424,15 @@ if [ "$need_prepare" = "1" ]; then
       patch -p1 -d "$SRC_DIR/vllm" < "$HERE/vllm-ec.patch" || { echo "FATAL: patch 失败 vllm-ec.patch" >&2; exit 1; }
     fi
     echo "[start]   applied vllm-ec.patch"
+  fi
+  if [ "$VLLM_TTFT_CPU_OPT_PATCH" = "1" ]; then
+    [ -f "$HERE/vllm-ttft-cpu-opt.patch" ] || { echo "FATAL: 缺补丁 $HERE/vllm-ttft-cpu-opt.patch" >&2; exit 1; }
+    if command -v git >/dev/null 2>&1; then
+      git -C "$SRC_DIR/vllm" apply "$HERE/vllm-ttft-cpu-opt.patch" || { echo "FATAL: git apply 失败 vllm-ttft-cpu-opt.patch" >&2; exit 1; }
+    else
+      patch -p1 -d "$SRC_DIR/vllm" < "$HERE/vllm-ttft-cpu-opt.patch" || { echo "FATAL: patch 失败 vllm-ttft-cpu-opt.patch" >&2; exit 1; }
+    fi
+    echo "[start]   applied vllm-ttft-cpu-opt.patch"
   fi
   # 第 1 行 = 序列+镜像指纹（决定"该不该重建"）
   # 第 2 行 = 建好那一刻的 git 状态指纹（决定"建好之后有没有被动过"）
