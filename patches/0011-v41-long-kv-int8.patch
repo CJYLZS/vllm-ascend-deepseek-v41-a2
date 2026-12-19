@@ -1,5 +1,5 @@
 diff --git a/csrc/attention/sparse_flash_mla/op_host/checkers/common_checker.cpp b/csrc/attention/sparse_flash_mla/op_host/checkers/common_checker.cpp
-index b9db146..19787ea 100644
+index b9db1461d..19787ea5b 100644
 --- a/csrc/attention/sparse_flash_mla/op_host/checkers/common_checker.cpp
 +++ b/csrc/attention/sparse_flash_mla/op_host/checkers/common_checker.cpp
 @@ -10,6 +10,7 @@
@@ -23,7 +23,7 @@ index b9db146..19787ea 100644
                                            std::to_string(headDim).c_str(), std::to_string(expectedDim).c_str()),
                  return ge::GRAPH_FAILED);
 diff --git a/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp b/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp
-index d0c01c5..46dce62 100644
+index d0c01c5c1..46dce6226 100644
 --- a/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp
 +++ b/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp
 @@ -2071,13 +2071,14 @@ ge::graphStatus SMLATilingCheck::CheckFeatureShape() const
@@ -52,7 +52,7 @@ index d0c01c5..46dce62 100644
      if (tilingInfo->npuArch == NpuArch::DAV_3510) {
          tilingData_.baseParams.set_oriSparseBlockCount(tilingInfo->oriSparseBlockCount);
 diff --git a/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.h b/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.h
-index 67a8cdd..d0472dd 100644
+index 67a8cdd12..d0472ddec 100644
 --- a/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.h
 +++ b/csrc/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.h
 @@ -169,6 +169,7 @@ TILING_DATA_FIELD_DEF(int64_t, cmpKvStride0)         // A2/A3
@@ -64,7 +64,7 @@ index 67a8cdd..d0472dd 100644
  REGISTER_TILING_DATA_CLASS(SparseFlashMlaCmpParamsOp, SparseFlashMlaCmpParams)
  
 diff --git a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_common_arch22.h b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_common_arch22.h
-index 0a14f49..7cf94d3 100644
+index 0a14f49b8..7cf94d3d2 100644
 --- a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_common_arch22.h
 +++ b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_common_arch22.h
 @@ -303,6 +303,7 @@ struct ConstInfo {
@@ -76,10 +76,18 @@ index 0a14f49..7cf94d3 100644
      uint64_t qSeqSize = 1ULL;     // q最大S长度
      int64_t kvCacheBlockSize = 0; // PA场景的block size
 diff --git a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_block_vector.h b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_block_vector.h
-index fa1864b..c229059 100644
+index fa1864bec..08b0ba0d3 100644
 --- a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_block_vector.h
 +++ b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_block_vector.h
-@@ -615,7 +615,7 @@ __aicore__ inline bool SMLAVectorBlock<SMLAT>::PrepareVec0AddressCache(int64_t t
+@@ -138,6 +138,7 @@ private:
+     static constexpr uint64_t SYNC_OUTPUT_BUF2_FLAG = 5;
+     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
+     static constexpr uint64_t SYNC_INPUT_V0BUF_FLAG = 7;
++    static constexpr uint64_t SYNC_KV8_OUT_FLAG = 2; // IDs 2,3 for kvMergUb_ MTE3<->V in packed mode
+     static constexpr uint32_t INPUT1_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_32K;
+     static constexpr uint32_t INPUT2_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_16K;
+     static constexpr uint32_t SOFTMAX_TMP_BUFFER_OFFSET = ConstInfo::BUFFER_SIZE_BYTE_1K;
+@@ -615,7 +616,7 @@ __aicore__ inline bool SMLAVectorBlock<SMLAT>::PrepareVec0AddressCache(int64_t t
      PipeBarrier<PIPE_V>();
      Muls(v0PhysicalCacheUb_, v0PhysicalCacheUb_, static_cast<int32_t>(constInfo.cmpKvStride0),
           V0_CACHE_TOPK_PER_AIV);
@@ -88,7 +96,7 @@ index fa1864b..c229059 100644
           V0_CACHE_TOPK_PER_AIV);
      PipeBarrier<PIPE_V>();
      Add(v0PhysicalCacheUb_, v0PhysicalCacheUb_, offsetUb, V0_CACHE_TOPK_PER_AIV);
-@@ -635,28 +635,29 @@ __aicore__ inline int64_t SMLAVectorBlock<SMLAT>::GetKeyGmOffset(int64_t realS2I
+@@ -635,28 +636,29 @@ __aicore__ inline int64_t SMLAVectorBlock<SMLAT>::GetKeyGmOffset(int64_t realS2I
          return -1;
      }
      int64_t realKeyGmOffset = 0;
@@ -124,12 +132,12 @@ index fa1864b..c229059 100644
      }
      return realKeyGmOffset;
  }
-@@ -671,14 +672,16 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInSingleKv(int64_t &mte2Size,
+@@ -671,15 +673,24 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInSingleKv(int64_t &mte2Size,
      }
      int64_t validS2Count =
          (realS2Idx + constInfo.sparseBlockSize > s2IdLimit ? s2IdLimit - realS2Idx : constInfo.sparseBlockSize);
 +    const int64_t rowElems = static_cast<int64_t>(constInfo.cmpKvHeadDim);
-+    const int64_t slotOffset = (rowElems == 304) ? 4096 : 0;
++    const bool packedKv8 = IsSameType<KV_T, bfloat16_t>::value && (rowElems == 304);
      DataCopyExtParams intriParams;
 -    intriParams.blockLen = validS2Count * constInfo.headDim * sizeof(KV_T);
 +    intriParams.blockLen = validS2Count * rowElems * sizeof(KV_T);
@@ -137,18 +145,28 @@ index fa1864b..c229059 100644
      intriParams.dstStride = 0;
      intriParams.srcStride = 0;
      DataCopyPadExtParams<KV_T> padParams{false, 0, 0, 0};
-     DataCopyPad(
+-    DataCopyPad(
 -        kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) + (mte2Size - mte3Size) * constInfo.headDim],
-+        kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) + slotOffset + (mte2Size - mte3Size) * rowElems],
-         cmpKvGm_[keyBNBOffset], intriParams, padParams);
+-        cmpKvGm_[keyBNBOffset], intriParams, padParams);
++    if (packedKv8) {
++        LocalTensor<KV_T> dstUb = inputBuff1.Get<KV_T>();
++        DataCopyPad(
++            dstUb[mergeMte3Idx % 2 * INPUT1_BUFFER_OFFSET / sizeof(KV_T) + (mte2Size - mte3Size) * rowElems],
++            cmpKvGm_[keyBNBOffset], intriParams, padParams);
++    } else {
++        DataCopyPad(
++            kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) + (mte2Size - mte3Size) * rowElems],
++            cmpKvGm_[keyBNBOffset], intriParams, padParams);
++    }
      mte2Size += validS2Count;
  }
-@@ -695,9 +698,11 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKv(int64_t &mte2Size, int64
+ 
+@@ -695,9 +706,11 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKv(int64_t &mte2Size, int64
          return;
      }
  
 +    const int64_t rowElems = static_cast<int64_t>(constInfo.cmpKvHeadDim);
-+    const int64_t slotOffset = (rowElems == 304) ? 4096 : 0;
++    const bool packedKv8 = IsSameType<KV_T, bfloat16_t>::value && (rowElems == 304);
      int64_t keySrcStride = 0;
      keySrcStride = ((keyOffset1 > keyOffset2 ? (keyOffset1 - keyOffset2) : (keyOffset2 - keyOffset1)) -
 -                    constInfo.sparseBlockSize * constInfo.headDim) *
@@ -156,7 +174,7 @@ index fa1864b..c229059 100644
                     sizeof(KV_T);
      if (unlikely(keySrcStride >= INT32_MAX || keySrcStride < 0 || realS2Idx1 + constInfo.sparseBlockSize >= s2IdLimit ||
                   realS2Idx2 + constInfo.sparseBlockSize >= s2IdLimit)) {
-@@ -707,7 +712,7 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKv(int64_t &mte2Size, int64
+@@ -707,7 +720,7 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKv(int64_t &mte2Size, int64
          CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, realS2Idx2, keyOffset2, s2IdLimit, runInfo);
      } else {
          DataCopyExtParams intriParams;
@@ -165,23 +183,32 @@ index fa1864b..c229059 100644
          intriParams.blockCount = (keyOffset1 >= 0) + (keyOffset2 >= 0);
          intriParams.dstStride = 0;
          intriParams.srcStride = keySrcStride;
-@@ -717,8 +722,8 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKv(int64_t &mte2Size, int64
+@@ -717,9 +730,16 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKv(int64_t &mte2Size, int64
          if (keyOffset2 > -1 && keyOffset2 < keyOffset1) {
              startGmOffset = keyOffset2;
          }
 -        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) +
 -                              (mte2Size - mte3Size) * constInfo.headDim],
-+        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) + slotOffset +
+-                    cmpKvGm_[startGmOffset], intriParams, padParams);
++        if (packedKv8) {
++            LocalTensor<KV_T> dstUb = inputBuff1.Get<KV_T>();
++            DataCopyPad(dstUb[mergeMte3Idx % 2 * INPUT1_BUFFER_OFFSET / sizeof(KV_T) +
 +                              (mte2Size - mte3Size) * rowElems],
-                     cmpKvGm_[startGmOffset], intriParams, padParams);
++                        cmpKvGm_[startGmOffset], intriParams, padParams);
++        } else {
++            DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) +
++                                  (mte2Size - mte3Size) * rowElems],
++                        cmpKvGm_[startGmOffset], intriParams, padParams);
++        }
          mte2Size += ((keyOffset1 > -1) + (keyOffset2 > -1)) * constInfo.sparseBlockSize;
      }
-@@ -729,32 +734,34 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKvFromPhysicalCache(int64_t
+ }
+@@ -729,33 +749,50 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyInKvFromPhysicalCache(int64_t
                                                                           int64_t mergeMte3Idx, int64_t cacheIdx0,
                                                                           int64_t cacheIdx1)
  {
 +    const int64_t rowElems = static_cast<int64_t>(constInfo.cmpKvHeadDim);
-+    const int64_t slotOffset = (rowElems == 304) ? 4096 : 0;
++    const bool packedKv8 = IsSameType<KV_T, bfloat16_t>::value && (rowElems == 304);
      int64_t keyOffset0 = static_cast<int64_t>(v0PhysicalCacheUb_.GetValue(cacheIdx0));
      int64_t keyOffset1 = static_cast<int64_t>(v0PhysicalCacheUb_.GetValue(cacheIdx1));
      int64_t keySrcStride = ((keyOffset0 > keyOffset1 ? keyOffset0 - keyOffset1 : keyOffset1 - keyOffset0) -
@@ -198,11 +225,20 @@ index fa1864b..c229059 100644
          DataCopyPadExtParams<KV_T> padParams{false, 0, 0, 0};
 -        int64_t ubOffset = mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) +
 -                           (mte2Size - mte3Size) * constInfo.headDim;
-+        int64_t ubOffset = mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) + slotOffset +
-+                           (mte2Size - mte3Size) * rowElems;
-         DataCopyPad(kvMergUb_[ubOffset], cmpKvGm_[keyOffset0], singleParams, padParams);
+-        DataCopyPad(kvMergUb_[ubOffset], cmpKvGm_[keyOffset0], singleParams, padParams);
 -        DataCopyPad(kvMergUb_[ubOffset + constInfo.headDim], cmpKvGm_[keyOffset1], singleParams, padParams);
-+        DataCopyPad(kvMergUb_[ubOffset + rowElems], cmpKvGm_[keyOffset1], singleParams, padParams);
++        if (packedKv8) {
++            LocalTensor<KV_T> dstUb = inputBuff1.Get<KV_T>();
++            int64_t ubOffset = mergeMte3Idx % 2 * INPUT1_BUFFER_OFFSET / sizeof(KV_T) +
++                               (mte2Size - mte3Size) * rowElems;
++            DataCopyPad(dstUb[ubOffset], cmpKvGm_[keyOffset0], singleParams, padParams);
++            DataCopyPad(dstUb[ubOffset + rowElems], cmpKvGm_[keyOffset1], singleParams, padParams);
++        } else {
++            int64_t ubOffset = mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) +
++                               (mte2Size - mte3Size) * rowElems;
++            DataCopyPad(kvMergUb_[ubOffset], cmpKvGm_[keyOffset0], singleParams, padParams);
++            DataCopyPad(kvMergUb_[ubOffset + rowElems], cmpKvGm_[keyOffset1], singleParams, padParams);
++        }
      } else {
          DataCopyExtParams pairParams;
          pairParams.blockCount = 2;
@@ -214,70 +250,196 @@ index fa1864b..c229059 100644
          int64_t startGmOffset = keyOffset0 < keyOffset1 ? keyOffset0 : keyOffset1;
 -        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) +
 -                              (mte2Size - mte3Size) * constInfo.headDim],
-+        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) + slotOffset +
+-                    cmpKvGm_[startGmOffset], pairParams, padParams);
++        if (packedKv8) {
++            LocalTensor<KV_T> dstUb = inputBuff1.Get<KV_T>();
++            DataCopyPad(dstUb[mergeMte3Idx % 2 * INPUT1_BUFFER_OFFSET / sizeof(KV_T) +
 +                              (mte2Size - mte3Size) * rowElems],
-                     cmpKvGm_[startGmOffset], pairParams, padParams);
++                        cmpKvGm_[startGmOffset], pairParams, padParams);
++        } else {
++            DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) +
++                                  (mte2Size - mte3Size) * rowElems],
++                        cmpKvGm_[startGmOffset], pairParams, padParams);
++        }
      }
      mte2Size += 2;
-@@ -768,8 +775,44 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyOutMrgeResult(int64_t mte2Siz
+ }
+@@ -765,11 +802,108 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::CopyOutMrgeResult(int64_t mte2Siz
+                                                                  int64_t s2GmStartOffset, int64_t mergeMte3Idx,
+                                                                  const RunInfo &runInfo)
+ {
++    const uint64_t slot = static_cast<uint64_t>(mergeMte3Idx % 2);
++    const bool packedKv8 = IsSameType<KV_T, bfloat16_t>::value && (constInfo.cmpKvHeadDim == 304ULL);
      if (mte2Size <= mte3Size) {
++        if (packedKv8) {
++            SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + slot);
++        }
          return;
      }
 -    SetFlag<AscendC::HardEvent::MTE2_MTE3>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
 -    WaitFlag<AscendC::HardEvent::MTE2_MTE3>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
-+    const uint64_t syncId = static_cast<uint64_t>(mergeMte3Idx % 2) + SYNC_INPUT_BUF2_FLAG;
-+    const int64_t slotBase = mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T);
-+    const uint64_t nRows = static_cast<uint64_t>(mte2Size - mte3Size);
-+    if (constInfo.cmpKvHeadDim == 304ULL) {
-+        if constexpr (IsSameType<KV_T, bfloat16_t>::value) {
-+            SetFlag<AscendC::HardEvent::MTE2_V>(syncId);
-+            WaitFlag<AscendC::HardEvent::MTE2_V>(syncId);
-+            SetFlag<AscendC::HardEvent::MTE2_S>(syncId);
-+            WaitFlag<AscendC::HardEvent::MTE2_S>(syncId);
++    if constexpr (IsSameType<KV_T, bfloat16_t>::value) {
++        if (constInfo.cmpKvHeadDim == 304ULL) {
++            const uint64_t syncRaw = SYNC_INPUT_BUF1_FLAG + slot;
++            const uint64_t syncOut = SYNC_KV8_OUT_FLAG + slot;
++            const int64_t rawBase = static_cast<int64_t>(slot) * INPUT1_BUFFER_OFFSET / sizeof(KV_T);
++            const int64_t outBase = static_cast<int64_t>(slot) * INPUT2_BUFFER_OFFSET / sizeof(KV_T);
++            const uint64_t nRows = static_cast<uint64_t>(mte2Size - mte3Size);
++            const uint8_t repRows = static_cast<uint8_t>(nRows);
 +
-+            LocalTensor<uint8_t> slotBytes = kvMergUb_[slotBase].template ReinterpretCast<uint8_t>();
-+            LocalTensor<half> fp16Tmp = slotBytes[13056].template ReinterpretCast<half>();
-+            LocalTensor<float> fp32Tmp = slotBytes[13952].template ReinterpretCast<float>();
-+            LocalTensor<bfloat16_t> outUb = kvMergUb_[slotBase].template ReinterpretCast<bfloat16_t>();
-+            for (uint64_t r = 0; r < nRows; r++) {
-+                LocalTensor<int8_t> rawRowI8 = slotBytes[8192 + r * 608].template ReinterpretCast<int8_t>();
-+                LocalTensor<bfloat16_t> outRowBf16 = outUb[r * 512];
-+                Cast(fp16Tmp, rawRowI8, RoundMode::CAST_NONE, 448);
-+                PipeBarrier<PIPE_V>();
-+                Cast(fp32Tmp, fp16Tmp, RoundMode::CAST_NONE, 448);
-+                float scale = rawRowI8[576].template ReinterpretCast<float>().GetValue(0);
-+                PipeBarrier<PIPE_V>();
-+                Muls(fp32Tmp, fp32Tmp, scale, 448);
-+                PipeBarrier<PIPE_V>();
-+                Cast(outRowBf16, fp32Tmp, RoundMode::CAST_RINT, 448);
-+                DataCopy(outRowBf16[448], rawRowI8[448].template ReinterpretCast<bfloat16_t>(), 64);
-+                PipeBarrier<PIPE_V>();
-+            }
-+            SetFlag<AscendC::HardEvent::V_MTE3>(syncId);
-+            WaitFlag<AscendC::HardEvent::V_MTE3>(syncId);
-+        } else {
-+            SetFlag<AscendC::HardEvent::MTE2_MTE3>(syncId);
-+            WaitFlag<AscendC::HardEvent::MTE2_MTE3>(syncId);
++            SetFlag<AscendC::HardEvent::MTE2_V>(syncRaw);
++            WaitFlag<AscendC::HardEvent::MTE2_V>(syncRaw);
++
++            LocalTensor<uint8_t> rawBytes = inputBuff1.Get<KV_T>()[rawBase].template ReinterpretCast<uint8_t>();
++            LocalTensor<int8_t> rawI8 = rawBytes.template ReinterpretCast<int8_t>();
++            LocalTensor<bfloat16_t> rawRope = rawBytes[448].template ReinterpretCast<bfloat16_t>();
++            LocalTensor<half> rawScaleF16 = rawBytes[576].template ReinterpretCast<half>();
++
++            LocalTensor<half> fp16Tmp = tmpBuff1.Get<half>();          // 16 * 448 * 2B = 14,336B <= 32KB
++            LocalTensor<float> fp32Tmp = outputBuff1.Get<float>();     // 16 * 448 * 4B = 28,672B <= 32KB
++            LocalTensor<bfloat16_t> outUb = kvMergUb_[outBase].template ReinterpretCast<bfloat16_t>();
++
++            // 1. int8 -> half directly from rawBuf (stride 19 blocks = 608B -> 28 blocks = 896B)
++            UnaryRepeatParams s8ToF16Params;
++            s8ToF16Params.dstBlkStride = 1;
++            s8ToF16Params.srcBlkStride = 1;
++            s8ToF16Params.dstRepStride = 28;
++            s8ToF16Params.srcRepStride = 19;
++            Cast<half, int8_t, true>(fp16Tmp[0], rawI8[0], RoundMode::CAST_NONE, 128, repRows, s8ToF16Params);
++            Cast<half, int8_t, false>(fp16Tmp[128], rawI8[128], RoundMode::CAST_NONE, 128, repRows, s8ToF16Params);
++            Cast<half, int8_t, false>(fp16Tmp[256], rawI8[256], RoundMode::CAST_NONE, 128, repRows, s8ToF16Params);
++            Cast<half, int8_t, true>(fp16Tmp[384], rawI8[384], RoundMode::CAST_NONE, 64, repRows, s8ToF16Params);
++            PipeBarrier<PIPE_V>();
++
++            // 2. half * scale_f16 directly from rawBuf[576] (16x replicated fp16 scale)
++            BinaryRepeatParams mulF16Params;
++            mulF16Params.dstBlkStride = 1;
++            mulF16Params.src0BlkStride = 1;
++            mulF16Params.src1BlkStride = 0;
++            mulF16Params.dstRepStride = 28;
++            mulF16Params.src0RepStride = 28;
++            mulF16Params.src1RepStride = 19;
++            Mul<half, true>(fp16Tmp[0], fp16Tmp[0], rawScaleF16, 128, repRows, mulF16Params);
++            Mul<half, false>(fp16Tmp[128], fp16Tmp[128], rawScaleF16, 128, repRows, mulF16Params);
++            Mul<half, false>(fp16Tmp[256], fp16Tmp[256], rawScaleF16, 128, repRows, mulF16Params);
++            Mul<half, true>(fp16Tmp[384], fp16Tmp[384], rawScaleF16, 64, repRows, mulF16Params);
++
++            // 2b. Copy RoPE directly from rawBuf[448] -> outUb[448] via vcopy, then release rawBuf early!
++            WaitFlag<AscendC::HardEvent::MTE3_V>(syncOut);
++            CopyRepeatParams ropeCopyParams;
++            ropeCopyParams.dstStride = 1;
++            ropeCopyParams.srcStride = 1;
++            ropeCopyParams.dstRepeatSize = 32;
++            ropeCopyParams.srcRepeatSize = 19;
++            Copy<bfloat16_t, true>(outUb[448], rawRope, 64, repRows, ropeCopyParams);
++            SetFlag<AscendC::HardEvent::V_MTE2>(syncRaw);
++            PipeBarrier<PIPE_V>();
++
++            // 3. half -> float (all nRows * 448 elements in 1 call)
++            Cast(fp32Tmp, fp16Tmp, RoundMode::CAST_NONE, static_cast<uint32_t>(nRows * 448));
++            PipeBarrier<PIPE_V>();
++
++            // 4. float -> bfloat16 directly into outUb (dstRepStride=32 blocks=1024B, srcRepStride=56 blocks=1792B)
++            UnaryRepeatParams f32ToBf16Params;
++            f32ToBf16Params.dstBlkStride = 1;
++            f32ToBf16Params.srcBlkStride = 1;
++            f32ToBf16Params.dstRepStride = 32;
++            f32ToBf16Params.srcRepStride = 56;
++            Cast<bfloat16_t, float, true>(outUb[0], fp32Tmp[0], RoundMode::CAST_RINT, 64, repRows, f32ToBf16Params);
++            Cast<bfloat16_t, float, false>(outUb[64], fp32Tmp[64], RoundMode::CAST_RINT, 64, repRows, f32ToBf16Params);
++            Cast<bfloat16_t, float, false>(outUb[128], fp32Tmp[128], RoundMode::CAST_RINT, 64, repRows, f32ToBf16Params);
++            Cast<bfloat16_t, float, false>(outUb[192], fp32Tmp[192], RoundMode::CAST_RINT, 64, repRows, f32ToBf16Params);
++            Cast<bfloat16_t, float, false>(outUb[256], fp32Tmp[256], RoundMode::CAST_RINT, 64, repRows, f32ToBf16Params);
++            Cast<bfloat16_t, float, false>(outUb[320], fp32Tmp[320], RoundMode::CAST_RINT, 64, repRows, f32ToBf16Params);
++            Cast<bfloat16_t, float, false>(outUb[384], fp32Tmp[384], RoundMode::CAST_RINT, 64, repRows, f32ToBf16Params);
++
++            SetFlag<AscendC::HardEvent::V_MTE3>(syncOut);
++            WaitFlag<AscendC::HardEvent::V_MTE3>(syncOut);
++
++            DataCopyExtParams dataCopyParams;
++            dataCopyParams.blockCount = mte2Size - mte3Size;
++            dataCopyParams.blockLen = constInfo.headDim * sizeof(KV_T);
++            dataCopyParams.srcStride = 0;
++            dataCopyParams.dstStride = 0;
++            DataCopyPad(kvMergeGm_[runInfo.cmpLoop % MERGE_CACHE_GM_BUF_NUM * 512 * 512 +
++                                   (s2GmStartOffset + mte3Size) * constInfo.headDim],
++                        kvMergUb_[outBase], dataCopyParams);
++            SetFlag<AscendC::HardEvent::MTE3_V>(syncOut);
++            return;
 +        }
-+    } else {
-+        SetFlag<AscendC::HardEvent::MTE2_MTE3>(syncId);
-+        WaitFlag<AscendC::HardEvent::MTE2_MTE3>(syncId);
 +    }
++
++    const uint64_t syncId = slot + SYNC_INPUT_BUF2_FLAG;
++    SetFlag<AscendC::HardEvent::MTE2_MTE3>(syncId);
++    WaitFlag<AscendC::HardEvent::MTE2_MTE3>(syncId);
  
      DataCopyExtParams dataCopyParams;
      dataCopyParams.blockCount = mte2Size - mte3Size;
-@@ -843,7 +886,8 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec0LImpl(
+@@ -821,11 +955,23 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec0LImpl(
+     int64_t s2IdxArray0 = -1;
+     int64_t s2IdxArray1 = -1;
+     bool needWaitMte3ToMte2 = true;
++    const bool packedKv8 = IsSameType<KV_T, bfloat16_t>::value && (constInfo.cmpKvHeadDim == 304ULL);
++    if (packedKv8) {
++        WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
++        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_FLAG);
++        WaitFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_PONG_FLAG);
++        SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_KV8_OUT_FLAG);
++        SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_KV8_OUT_FLAG + 1);
++    }
+     // 处理两个基本块
+     for (int64_t s2GmOffsetArray = s2GmStartOffset; s2GmOffsetArray < s2GmLimit;
+          s2GmOffsetArray += 2 * constInfo.sparseBlockSize) {
+         if (needWaitMte3ToMte2) {
+-            WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
++            if (packedKv8) {
++                WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + (mergeMte3Idx % 2));
++            } else {
++                WaitFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
++            }
+             needWaitMte3ToMte2 = false;
+         }
+         if constexpr (USE_PHYSICAL_CACHE) {
+@@ -836,22 +982,34 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::ProcessVec0LImpl(
+             GetRealS2Idx(s2GmOffsetArray, s2IdxArray0, topkGmBaseOffset, runInfo);
+             if (unlikely(s2IdxArray0 < 0)) {
+                 CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
+-                SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
++                if (!packedKv8) {
++                    SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
++                }
+                 mergeMte3Idx++;
+                 break;
+             }
              GetRealS2Idx(s2GmOffsetArray + constInfo.sparseBlockSize, s2IdxArray1, topkGmBaseOffset, runInfo);
              CopyInKv(mte2Size, mte3Size, mergeMte3Idx, s2IdxArray0, s2IdxArray1, runInfo);
          }
 -        if ((mte2Size - mte3Size + 2 * constInfo.sparseBlockSize > 16) ||
-+        const int64_t maxBatchRows = (constInfo.cmpKvHeadDim == 304ULL) ? 8 : 16;
++        const int64_t maxBatchRows = 16;
 +        if ((mte2Size - mte3Size + 2 * constInfo.sparseBlockSize > maxBatchRows) ||
              s2GmOffsetArray + 2 * constInfo.sparseBlockSize >= s2GmLimit) {
              CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
              mte3Size = mte2Size;
+-            SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
++            if (!packedKv8) {
++                SetFlag<AscendC::HardEvent::MTE3_MTE2>(mergeMte3Idx % 2 + SYNC_INPUT_BUF2_FLAG);
++            }
+             mergeMte3Idx++;
+             needWaitMte3ToMte2 = true;
+         }
+     }
++    if (packedKv8) {
++        WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_KV8_OUT_FLAG);
++        WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_KV8_OUT_FLAG + 1);
++        SetFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_FLAG);
++        SetFlag<AscendC::HardEvent::MTE3_MTE2>(SYNC_INPUT_BUF2_PONG_FLAG);
++        SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
++    }
+     return;
+ }
+ 
 diff --git a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_kernel.h b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_kernel.h
-index e32c961..2ade85f 100644
+index e32c9614b..2ade85fcf 100644
 --- a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_kernel.h
 +++ b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_kernel.h
 @@ -218,6 +218,7 @@ __aicore__ inline void SparseFlashMlaCsa<SMLAT>::InitTilingData()
@@ -289,7 +451,7 @@ index e32c961..2ade85f 100644
      constInfo.oriKvStride0 = tilingData->baseParams.oriKvStride0;
      constInfo.oriWinLeft = tilingData->baseParams.oriWinLeft;
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index 429f5a3..3280731 100644
+index 429f5a3a8..69d5f9df8 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
 @@ -50,12 +50,16 @@ from vllm_ascend.core.kv_cache_interface import (
@@ -320,15 +482,15 @@ index 429f5a3..3280731 100644
 +
 +
 +def _pack_long_kv_nope448_int8(values: torch.Tensor, nope_dim: int = 448) -> torch.Tensor:
-+    """Pack [T, 512] BF16 rows into [T, 304] BF16 view (448B i8 + 128B bf16 + 4B fp32 + 28B pad)."""
++    """Pack [T, 512] BF16 rows into [T, 304] BF16 view (448B i8 + 128B bf16 + 32B 16xfp16 scale)."""
 +    nope = values[:, :nope_dim].float()
 +    rope_u8 = values[:, nope_dim:].contiguous().view(torch.uint8)
 +    amax = nope.abs().amax(dim=-1, keepdim=True)
-+    scale = (amax / 127.0).clamp(min=1e-8)
++    scale_f16 = (amax / 127.0).clamp(min=1e-6).to(torch.float16)
++    scale = scale_f16.float()
 +    q_u8 = (nope / scale).round().clamp(-127, 127).to(torch.int8).view(torch.uint8)
-+    scale_u8 = scale.contiguous().view(torch.uint8)
-+    pad_u8 = values.new_zeros((values.shape[0], 28), dtype=torch.uint8)
-+    return torch.cat((q_u8, rope_u8, scale_u8, pad_u8), dim=-1).view(torch.bfloat16)
++    scale_u8 = scale_f16.expand(-1, 16).contiguous().view(torch.uint8)
++    return torch.cat((q_u8, rope_u8, scale_u8), dim=-1).view(torch.bfloat16)
 +
 +
  def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
@@ -400,7 +562,7 @@ index 429f5a3..3280731 100644
  
  class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
 diff --git a/vllm_ascend/compilation/static_kernel.py b/vllm_ascend/compilation/static_kernel.py
-index e6cceda..8203e62 100644
+index e6ccedaa1..8203e62ac 100644
 --- a/vllm_ascend/compilation/static_kernel.py
 +++ b/vllm_ascend/compilation/static_kernel.py
 @@ -671,6 +671,8 @@ def _build_snapshot_metadata(vllm_config: VllmConfig, *, num_gpu_blocks: int | N
@@ -413,7 +575,7 @@ index e6cceda..8203e62 100644
  
  
 diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
-index d89a139..1fe4f46 100644
+index d89a13944..1fe4f465f 100644
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
 @@ -141,6 +141,12 @@ env_variables: dict[str, Callable[[], Any]] = {
@@ -430,7 +592,7 @@ index d89a139..1fe4f46 100644
  
  # end-env-vars-definition
 diff --git a/vllm_ascend/models/deepseek_v41/cache_config.py b/vllm_ascend/models/deepseek_v41/cache_config.py
-index 75c8b25..5f9fb91 100644
+index 75c8b252c..5f9fb9142 100644
 --- a/vllm_ascend/models/deepseek_v41/cache_config.py
 +++ b/vllm_ascend/models/deepseek_v41/cache_config.py
 @@ -35,6 +35,7 @@ STATE_RING_ROWS = 32
@@ -496,10 +658,10 @@ index 75c8b25..5f9fb91 100644
  
 diff --git a/vllm_ascend/ops/triton/pack_long_kv_int8.py b/vllm_ascend/ops/triton/pack_long_kv_int8.py
 new file mode 100644
-index 0000000..a9a15e6
+index 000000000..7fbf8208d
 --- /dev/null
 +++ b/vllm_ascend/ops/triton/pack_long_kv_int8.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,115 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Fused NPU Triton kernel to quantize and scatter nope448_int8 long-KV rows."""
@@ -558,8 +720,9 @@ index 0000000..a9a15e6
 +            val_row_ptr = val_ptr + t * val_row_stride
 +            nope = tl.load(val_row_ptr + offs_512, mask=nope_mask, other=0.0).to(tl.float32)
 +            amax = tl.max(tl.abs(nope), axis=0)
-+            scale = tl.maximum(tl.div_rn(amax, 127.0), 1e-8)
-+            q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(nope, scale))
++            scale_f16 = tl.maximum(tl.div_rn(amax, 127.0), 1e-6).to(tl.float16)
++            scale_f32 = scale_f16.to(tl.float32)
++            q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(nope, scale_f32))
 +            q_i8 = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
 +
 +            row_byte_off = blk * cache_blk_stride_bytes + off * PACKED_ROW_BYTES
@@ -568,8 +731,9 @@ index 0000000..a9a15e6
 +            rope = tl.load(val_row_ptr + NOPE_DIM + offs_64)
 +            tl.store(cache_bf16_ptr + (row_byte_off >> 1) + rope_bf16_off + offs_64, rope)
 +
-+            scale_i32 = scale.to(tl.int32, bitcast=True)
-+            tail = tl.where(offs_8 == 0, scale_i32, 0)
++            scale_u16 = scale_f16.to(tl.uint16, bitcast=True).to(tl.int32)
++            scale_pair_i32 = scale_u16 | (scale_u16 << 16)
++            tail = offs_8 * 0 + scale_pair_i32
 +            tl.store(cache_i32_ptr + (row_byte_off >> 2) + tail_i32_off + offs_8, tail)
 +
 +
@@ -614,7 +778,7 @@ index 0000000..a9a15e6
 +        PACKED_ROW_BYTES=608,
 +    )
 diff --git a/vllm_ascend/patch/worker/patch_attn_utils.py b/vllm_ascend/patch/worker/patch_attn_utils.py
-index 58821c9..783e817 100644
+index 58821c97a..783e81720 100644
 --- a/vllm_ascend/patch/worker/patch_attn_utils.py
 +++ b/vllm_ascend/patch/worker/patch_attn_utils.py
 @@ -124,3 +124,56 @@ if hasattr(v1_worker_utils.AttentionGroup, "_with_kernel_block_table"):
@@ -675,7 +839,7 @@ index 58821c9..783e817 100644
 +_vllm_gpu_model_runner.init_attn_backend = _init_attn_backend_v41_merged
 +_vllm_gpu_speculator.init_attn_backend = _init_attn_backend_v41_merged
 diff --git a/vllm_ascend/utils.py b/vllm_ascend/utils.py
-index 577dcf6..111afeb 100644
+index 577dcf651..111afeb20 100644
 --- a/vllm_ascend/utils.py
 +++ b/vllm_ascend/utils.py
 @@ -535,6 +535,9 @@ def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:

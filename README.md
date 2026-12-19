@@ -45,6 +45,17 @@ python3 bench/bench.py --prompt-tokens 8192   --out-tokens 1024 --conc 1,4,8,16 
 python3 bench/bench.py --prompt-tokens 131072 --out-tokens 1024 --conc 1,4,8,16 --reps 3
 ```
 
+### 长 KV 量化（`0011 nope448_int8`）精度评测
+
+对比 `BF16` 基线（`VLLM_ASCEND_V41_LONG_KV_QUANT=none`），开启 `0011`（`nope448_int8`，`fp16` 16 路重复 scale + SMLA 核内反量化，NPU KV 容量 **`7,369,273 tokens / 7.03x @ 1M`**）的 4 项评测结果：
+
+| 评测套件 | 规模 / 设置 | 实测结果 | 相对 `BF16` 基线 |
+|---|---|---|---|
+| **长上下文 PPL & Logprob 漂移** | 16 篇长文，72,593 tokens（`pos≥256`: 68,513；`pos≥1024`: 56,225） | `ppl_all=1.9505`，`ppl_long_kv=1.8789`，`ppl_deep=1.8270` | **`-0.0227%`** / **`+0.0562%`** / **`+0.0646%`**（`mean_abs_dlogp_pos256=0.0259`，`p95=0.1250`，`p99=0.2540`，`max=1.5000`） |
+| **Multi-Depth Single & Multi-Needle** | 16K / 64K / 124K × 10%/50%/90% 深度 + 64K/124K 3-key Multi-Needle | **`15/15`** 精确命中 | 全部命中（无回退） |
+| **Long-Context BoolQ** | 20 例（>2K 干扰间隔） | **`20/20`** | 与 BF16 **100%** 一致 |
+| **Long-CoT Math 推理** | 10 题 | **`10/10`** 正确 | 与 BF16 **`10/10`** 一致 |
+
 ---
 
 ## 1. 前置条件
@@ -274,7 +285,8 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：预安装快照指纹与 `_aclnn_reselect_static_kernel_with_path` 秒级快加载；限制 `op_compiler` 并发（`VLLM_ASCEND_STATIC_KERNEL_JOBS`）并注入 `PR_SET_CHILD_SUBREAPER` 回收孤儿 `RouteServer` 进程；按算子 SHA-256 缓存实现跨配置增量静态核编译（`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE`） |
 | `0009-dsa-v41-eager-single-stream-qkv.patch` | `attention/dsa_v41.py`：eager prefill 阶段旁路 `_multistream_qkv` 多流同步，降低 Host 下发开销并改善长 Prefill 期间混批 Decode 抖动 |
 | `0010-v41-compact-kv-slots.patch` | `models/deepseek_v41/cache_config.py` + `ops/triton/compressor/compressor_triton.py`：Super-Slot 无损 KV 紧凑打包（`L2+L8` 合并进 1 个 Super-Slot、仅在兼容槽位做 SWA/State 别名并转置防冲突、Triton 压缩器支持非连续 `state_cache.stride(0)`），在零精度损失下将可用物理块提升 `+46.5%`（`34,184 → 50,076`）、NPU KV 总容量提升 `+35.4%`（`4.02M → 5.44M` tokens），由 `VLLM_ASCEND_V41_COMPACT_KV_SLOTS`（默认 `1`）控制 |
-| `0011-v41-long-kv-int8.patch` | `cache_config.py` + `dsa_v41.py` + `pack_long_kv_int8.py` + `patch_attn_utils.py` + `utils.py` + `envs.py` + `static_kernel.py` + `csrc/attention/sparse_flash_mla`：长 KV `nope448_int8` 存储压缩（608B/head）、AscendC SMLA OPP 核内解量化、融合 Triton 量化写缓存、C2 `common_v41_metadata` bundle 复用修复、同物理规格 SWA/State `AttentionGroup` 合并与 `0008` 快照指纹扩展；NPU KV 容量从 `5.44M → 7.37M` tokens（`7.03x @ 1M`，`num_blocks=67,793`），精度门禁通过（3-pass PPL `+0.021%`，Needle `15/15`，BoolQ `20/20`，Math `10/10`），由 `VLLM_ASCEND_V41_LONG_KV_QUANT`（默认 `nope448_int8`）控制 |
+| `0011-v41-long-kv-int8.patch` | `cache_config.py` + `dsa_v41.py` + `pack_long_kv_int8.py` + `patch_attn_utils.py` + `utils.py` + `envs.py` + `static_kernel.py` + `csrc/attention/sparse_flash_mla`：长 KV `nope448_int8` 存储压缩（608B/head，tail 存储 16 路重复 `fp16` scale）、AscendC SMLA OPP 核内解量化（解耦 `inputBuff1`/`inputBuff2` 双缓冲、零 UB→UB `DataCopy`、全 16 行单块 `fp16` scale 向量反量化与提前 `V_MTE2` 释放）、融合 Triton 量化写缓存、C2 `common_v41_metadata` bundle 复用修复、同物理规格 SWA/State `AttentionGroup` 合并与 `0008` 快照指纹扩展；NPU KV 容量从 `5.44M → 7.37M` tokens（`7.03x @ 1M`，`num_blocks=67,793`），精度评测通过（`ppl_all -0.023%`、`ppl_long_kv +0.056%`、`ppl_deep +0.065%`，Needle `15/15`，BoolQ `20/20`，Math `10/10`），由 `VLLM_ASCEND_V41_LONG_KV_QUANT`（默认 `nope448_int8`）控制 |
+| `0012-v41-batch-swa-dispatch.patch` | `packed_cache_slot_mapping.py` + `attn_utils.py` + `dspark_swa_indices.py` + `dsa_v1.py` + `dsa_v41.py`：2D 批量 SWA 槽位映射（20 target SWA 组与 2 draft SWA 组分别合并为单次 kernel launch）、持久 ACLGraph 缓冲区、Draft KV 组共享 `dspark_swa_indices` 与 `aclnnSparseFlashMlaMetadata`、Compressor state 组共享 metadata，消除 25-group Host 下发开销（对 `nope448_int8` 与 BF16 均生效） |
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
 | `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复、`tokenize_prompt` 改用 `encode_batch` 释放 GIL 避免高并发长 prompt TTFT 退化 |
 | `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
