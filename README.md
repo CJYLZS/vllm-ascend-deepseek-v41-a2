@@ -293,7 +293,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
 | `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复、`tokenize_prompt` 改用 `encode_batch` 释放 GIL 避免高并发长 prompt TTFT 退化 |
 | `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
-| `vllm-ttft-cpu-opt.patch` | 默认启用（由 `VLLM_TTFT_CPU_OPT_PATCH` 控制）：`vllm/v1/engine/detokenizer.py`（`DecodeStream` 仅传 prompt 末尾 32 token，消除 128K 长上下文主线程 GIL 阻塞）、`vllm/renderers/base.py`（`validate_token_ids` 对 `np.ndarray`/`array('i')` 走 C 级 min/max 快路径）、`vllm/v1/core/kv_cache_utils.py`（`array('i')` 零拷贝 `memoryview` + domain-separated SHA-256 快路径，降 `EngineCore` 请求入队哈希开销） |
+| `vllm-ttft-cpu-opt.patch` | 默认启用（由 `VLLM_TTFT_CPU_OPT_PATCH` 控制）：`vllm/v1/engine/detokenizer.py`（`DecodeStream` 仅传 prompt 末尾 32 token，消除 128K 长上下文主线程 GIL 阻塞）、`vllm/renderers/base.py`（`validate_token_ids` 对 `array.array` 全 10 种整型 typecode `bBhHiIlLqQ` 走 C 级 min/max 快路径）、`vllm/v1/core/kv_cache_utils.py`（`array('i')` 零拷贝 `memoryview` + domain-separated SHA-256 快路径，降 `EngineCore` 请求入队哈希开销） |
 | `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 零宽空格逃逸防护（仅 `VLLM_1214_PATCH=0` 时回退使用） |
 
 > 注：原 `0003-dsa-v1-o-proj-2d.patch` 已由上游 `#21782` 合入，在 `v0.34.0rc1` 中退役；原 `0101`（MRV2 抢占恢复修复）已由上游内置。
