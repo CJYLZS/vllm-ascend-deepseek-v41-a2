@@ -106,10 +106,17 @@ SRC_DIR="${SRC_DIR:-${BASE_TREE:-$HERE/tree}}"
 # 落点由 base_pgo_dest 探测镜像决定，不再写死 python 版本号。
 PGO_SO="${PGO_SO:-}"
 [ -n "$PGO_SO" ] || [ -z "${BASE_PGO_SO_REL:-}" ] || PGO_SO="$HERE/$BASE_PGO_SO_REL"
+[ -z "$PGO_SO" ] || PGO_SO="$(readlink -m "$PGO_SO")"
 if [ "${PGO:-1}" = "0" ]; then
   PGO_SO=""
 fi
-LOG_DIR="${LOG_DIR:-$HERE/runtime/$(hostname -s)/$NAME}"
+if [ -z "${LOG_DIR:-}" ]; then
+  if [ -n "${RUNTIME_ROOT:-}" ]; then
+    LOG_DIR="$(readlink -m "$RUNTIME_ROOT")/$(hostname -s)/$NAME"
+  else
+    LOG_DIR="$HERE/runtime/$(hostname -s)/$NAME"
+  fi
+fi
 CACHE_DIR="${CACHE_DIR:-$LOG_DIR/cache}"
 PYCACHE_DIR="${PYCACHE_DIR:-$LOG_DIR/run/pycache}"
 TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$CACHE_DIR/triton}"
@@ -286,21 +293,21 @@ series_fingerprint() {
     local f
     for f in $list; do
       if [ -f "$HERE/patches/$f" ]; then
-        md5sum "$HERE/patches/$f"
+        (cd "$HERE" && md5sum "patches/$f")
       else
         echo "MISSING $f"
       fi
     done
     if [ "$VLLM_1214_PATCH" = "1" ]; then
-      md5sum "$HERE/vllm-1214.patch" 2>/dev/null
+      (cd "$HERE" && md5sum "vllm-1214.patch" 2>/dev/null)
     else
-      md5sum "$HERE/vllm.patch" 2>/dev/null
+      (cd "$HERE" && md5sum "vllm.patch" 2>/dev/null)
     fi
     if [ "$EC_PATCH" = "1" ]; then
-      md5sum "$HERE/vllm-ec.patch" 2>/dev/null
+      (cd "$HERE" && md5sum "vllm-ec.patch" 2>/dev/null)
     fi
     if [ "$VLLM_TTFT_CPU_OPT_PATCH" = "1" ]; then
-      md5sum "$HERE/vllm-ttft-cpu-opt.patch" 2>/dev/null
+      (cd "$HERE" && md5sum "vllm-ttft-cpu-opt.patch" 2>/dev/null)
     fi
   } | md5sum | cut -d' ' -f1
 }
@@ -492,15 +499,17 @@ if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ]; then
   elif [ "${DRY_RUN_SKIP_TREE:-0}" != "1" ]; then
     want_opp_fp=$({
       printf 'image=%s\n' "$(image_identity)"
-      find "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla" -type f | sort | xargs sha256sum
+      (cd "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla" && find . -type f | sort | xargs sha256sum)
     } | sha256sum | cut -d' ' -f1)
     if [ ! -f "$CUSTOM_OPP_DIR/.opp-fingerprint" ]        || [ "$(cat "$CUSTOM_OPP_DIR/.opp-fingerprint" 2>/dev/null || true)" != "$want_opp_fp" ]        || [ ! -d "$CUSTOM_OPP_DIR/vendors/custom_transformer/op_impl" ]; then
       if [ "${DRY_RUN:-0}" = "1" ]; then
         echo "[start] DRY_RUN=1：需要编译 0011 自定义 SMLA OPP -> $CUSTOM_OPP_DIR（跳过落盘）" >&2
+      elif [ "${SKIP_OPP_BUILD:-0}" = "1" ]; then
+        echo "[start] SKIP_OPP_BUILD=1：跳过 0011 自定义 SMLA OPP 编译（仅校验补丁树）" >&2
       else
         echo "[start] 编译 0011 自定义 SMLA OPP -> $CUSTOM_OPP_DIR（首次约 2~3 min，后续命中指纹复用）"
         mkdir -p "$CUSTOM_OPP_DIR"
-        docker run --rm --entrypoint bash \
+        docker run --rm --privileged --entrypoint bash \
           -e CMAKE_BUILD_PARALLEL_LEVEL="${OPP_BUILD_JOBS:-64}" \
           -v "$SRC_DIR/vllm-ascend/csrc:/src_csrc:ro" \
           -v "$CUSTOM_OPP_DIR:/out:rw" \
@@ -509,6 +518,7 @@ if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ]; then
             if [ -n "${ASCEND_HOME_PATH:-}" ] && [ -f "${ASCEND_HOME_PATH}/bin/setenv.bash" ]; then
               source "${ASCEND_HOME_PATH}/bin/setenv.bash" || true
             fi
+            export PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.3.0}/aarch64-linux/bin:$PATH"
             rm -rf /tmp/smla_build
             mkdir -p /tmp/smla_build
             cp -a /src_csrc /tmp/smla_build/csrc
