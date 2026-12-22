@@ -303,3 +303,11 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 ## 9. 换基座（升级新镜像）
 
 一个基座对应一条分支（修改 `base.conf` 中的 `BASE_IMAGE`、`BASE_IMAGE_ID`、`BASE_TREE_DIR` 与 `BASE_PGO_SO_REL`，按 `AGENTS.md §2.4` 三路复演补丁，用 `PREPARE_ONLY=1` 建新树、`DRY_RUN=1` 校命令后起服验证）。
+
+---
+
+## 10. License
+
+- 本仓库中的原创脚本（`start-server.sh`、`base.sh`、`kv_offload.sh`、`base.conf`、`pgo/build_scripts/`、`bench/`、`tests/` 等）、文档及原创补丁均采用 **[Apache License 2.0](LICENSE)** 授权，允许用于内部测试、生产部署、修改及在保留版权与许可声明的前提下再分发。
+- 补丁中包含的上游代码上下文及 `L1` 上游 backport（如 `vllm-1214.patch`、`vllm-ec.patch` 等，来源见 [patches/MANIFEST.md](patches/MANIFEST.md)）保留上游 **vLLM** / **vLLM-Ascend** 原有的 **Apache-2.0** 版权与许可声明。
+- GitHub Release（`pgo-py3.12.13-aarch64`）附带的预编译 `libpython3.12.so.1.0`（以及通过 `pgo/build_scripts/` 本地构建的同名产物）由上游 CPython 3.12.13 源码编译而来：构建脚本按本仓库 **Apache-2.0** 授权，编译产出的 CPython 二进制遵循上游 **[Python Software Foundation License Version 2 (PSF-2.0)](https://docs.python.org/3/license.html)**（允许内部测试、生产使用及在保留 CPython 许可声明的前提下再分发）。
