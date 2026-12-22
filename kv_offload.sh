@@ -44,6 +44,12 @@ KV_CONF_DIR="${KV_CONF_DIR:-}"             # 由调用方给（实例级）
 KV_CONF_IN_CT="${KV_CONF_IN_CT:-/workspace/kvconf}"
 # 逃生阀：挂载树缺 0101 修复时默认 FATAL；确实要带病跑才置 1。
 KV_ALLOW_UNFIXED_TREE="${KV_ALLOW_UNFIXED_TREE:-0}"
+# 大页挂载策略（auto|1|0）：
+#   auto（默认）：宿主机存在 /dev/hugepages 时自动挂载给容器，让 HYBM 在配置了静态大页的机器上优先走 hugetlbfs；
+#                 宿主机 HugePages_Free=0 时 HYBM 会自动回退 /dev/shm，零回归。
+#   1           ：强制挂载 -v /dev/hugepages:/dev/hugepages（宿主机不存在该目录时报错）
+#   0           ：禁用挂载（强制 HYBM 回退 /dev/shm，适合宿主机仅有少量静态大页被其他进程占用的场景）
+KV_HUGEPAGES="${KV_HUGEPAGES:-auto}"
 
 KV_ACTIVE=0
 KV_ENVS=()
@@ -88,6 +94,10 @@ kv_offload_plan() {
       exit 2
     fi
   done
+  case "$KV_HUGEPAGES" in
+    auto|0|1) ;;
+    *) echo "FATAL: KV_HUGEPAGES=$KV_HUGEPAGES（应为 auto|1|0）" >&2; exit 2 ;;
+  esac
   case "$KV_PROTOCOL" in
     host_shm) ;;
     host_rdma)
@@ -98,6 +108,9 @@ kv_offload_plan() {
       echo "[kv]       别用单 rank 的结论外推；默认值是 host_shm。" >&2 ;;
     *) echo "FATAL: 未知 KV_PROTOCOL=$KV_PROTOCOL（host_shm|host_rdma|device_rdma）" >&2; exit 2 ;;
   esac
+
+  local machine
+  machine=$(awk -v a="$KV_DRAM_GB" -v b="${TP:-8}" 'BEGIN{printf "%.1f", a*b}')
 
   mkdir -p "$KV_CONF_DIR"
   # 引擎侧：dram.size 是**每 rank**，8 卡要 ×8 内存（8 卡 2GB ⇒ 整机 16GB）
@@ -117,15 +130,53 @@ ock.mmc.meta_service.metrics_url = http://127.0.0.1:${KV_METRICS_PORT}
 ock.mmc.log_level = info
 EOF
 
+  local hp_mount=0 hp_status="off" hp_free_pages="" hp_page_kb="" hp_free_gb=""
+  case "$KV_HUGEPAGES" in
+    1)
+      if [ ! -d /dev/hugepages ]; then
+        echo "FATAL: KV_HUGEPAGES=1 但宿主机不存在 /dev/hugepages（请挂载 hugetlbfs 或改用 KV_HUGEPAGES=auto/0）" >&2
+        exit 2
+      fi
+      hp_mount=1 ;;
+    auto)
+      [ -d /dev/hugepages ] && hp_mount=1 ;;
+    0)
+      hp_mount=0 ;;
+  esac
+
   KV_ACTIVE=1
   KV_ENVS=(-e MMC_LOCAL_CONFIG_PATH="$KV_CONF_IN_CT/mmc-local.conf")
   KV_MOUNTS=(-v "$KV_CONF_DIR:$KV_CONF_IN_CT:ro")
+  if [ "$hp_mount" = "1" ]; then
+    KV_MOUNTS+=(-v /dev/hugepages:/dev/hugepages)
+    if [ -r /proc/meminfo ]; then
+      hp_free_pages=$(awk '/^HugePages_Free:/ {print $2; exit}' /proc/meminfo)
+      hp_page_kb=$(awk '/^Hugepagesize:/ {print $2; exit}' /proc/meminfo)
+      if [ -n "$hp_free_pages" ] && [ -n "$hp_page_kb" ]; then
+        hp_free_gb=$(awk -v p="$hp_free_pages" -v k="$hp_page_kb" 'BEGIN{printf "%.1f", p*k/1048576}')
+        if [ "$hp_free_pages" -gt 0 ]; then
+          hp_status="mounted (free=${hp_free_gb}GB)"
+          if awk -v f="$hp_free_gb" -v m="$machine" 'BEGIN{exit !(f+0 < m+0)}'; then
+            echo "[kv] 警告：宿主机可用静态大页仅 ${hp_free_gb}GB，小于整机 KV 池需求 ${machine}GB" >&2
+            echo "[kv]       HYBM 只检查 HugePages_Free > 0，会尝试使用 hugetlbfs 并可能在分配中途失败。" >&2
+            echo "[kv]       请扩容大页（vm.nr_hugepages）或设置 KV_HUGEPAGES=0 强制回退 /dev/shm。" >&2
+          fi
+        else
+          hp_status="mounted (free=0, fallback /dev/shm)"
+        fi
+      else
+        hp_status="mounted (meminfo unavailable)"
+      fi
+    else
+      hp_status="mounted (meminfo unreadable)"
+    fi
+  elif [ "$KV_HUGEPAGES" = "auto" ]; then
+    hp_status="off (/dev/hugepages missing, fallback /dev/shm)"
+  fi
   KV_ARGS=(--kv-transfer-config
     "{\"kv_connector\":\"AscendStoreConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"backend\":\"memcache\"}}")
 
-  local machine
-  machine=$(awk -v a="$KV_DRAM_GB" -v b="${TP:-8}" 'BEGIN{printf "%.1f", a*b}')
-  echo "[kv] kv_offload=1 protocol=$KV_PROTOCOL dram=${KV_DRAM_GB}GB/rank (整机 ${machine}GB，${TP:-8} rank)"
+  echo "[kv] kv_offload=1 protocol=$KV_PROTOCOL dram=${KV_DRAM_GB}GB/rank (整机 ${machine}GB，${TP:-8} rank) hugepages=$hp_status"
   echo "[kv]            conf=$KV_CONF_DIR/mmc-local.conf -> $KV_CONF_IN_CT/mmc-local.conf"
   echo "[kv]            meta=$KV_META_NAME :$KV_META_PORT/:$KV_STORE_PORT/:$KV_METRICS_PORT"
 }

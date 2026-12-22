@@ -173,7 +173,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `VLLM_ASCEND_STATIC_KERNEL_OP_CACHE` | `1` | 按算子内容 SHA-256 的跨配置增量静态核缓存（落盘至 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/`；修改 `BAT` 或图桶表触发桶级未命中时仅编译新增算子，设 `0` 关闭） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
-| `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
+| `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB；`KV_HUGEPAGES=auto|1|0`，默认 `auto` 自动挂载宿主机 `/dev/hugepages`） |
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
 | `PASSTHRU_ENVS_STR` | 6 gate + AIV + Breakable | 覆盖会整串替换；仅追加时请保留默认 6 个 gate、`HCCL_OP_EXPANSION_MODE=AIV` 与 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` |
 | `VLLM_1214_PATCH` | `1` | 启用 `vllm-1214.patch`（`0` 回退原 `vllm.patch`） |
@@ -207,6 +207,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
      ```
   3. **跳过 PGO**：直接传 `PGO=0 bash start-server.sh` 即可正常起服。
 - **KV 外部池（`KV_OFFLOAD=1`）**：使用 `AscendStoreConnector` + `memcache_hybrid 1.3.1`（`host_shm`），自动拉起配套 `*-mmc-meta` 容器（端口 `5100/6100/8100`）。
+  - 大页挂载（`KV_HUGEPAGES=auto|1|0`，默认 `auto`）：宿主机存在 `/dev/hugepages` 时自动追加 `-v /dev/hugepages:/dev/hugepages`，避免预留静态大页的机器因容器内不可见而回退 `/dev/shm` 导致 OOM；`HugePages_Free=0` 时 HYBM 会自动回退 `/dev/shm` 零回归。若宿主机仅剩少量大页（`0 < Free < KV_DRAM_GB × TP`），启动时会打印警告，可扩容大页或设 `KV_HUGEPAGES=0` 强制走 `/dev/shm`。
   - 切换权重或升级镜像版本重启前，需先清理旧 meta 容器：`docker rm -f <NAME>-mmc-meta`。
   - 验证命令：
     ```bash
