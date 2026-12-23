@@ -140,10 +140,27 @@ if ! grep -q '^0011-' "$HERE/series.conf" 2>/dev/null; then
   VLLM_ASCEND_V41_LONG_KV_QUANT="none"
 fi
 CUSTOM_OPP_DIR="${CUSTOM_OPP_DIR:-$SRC_DIR/custom_opp_smla_kv8}"
+# G64 INT8 long KV（0013 上游 #23515 + 0014 Mooncake 适配，默认开）：
+# --kv-cache-dtype int8_swa_bf16；series 未启用 0013 时自动回退 0（树里无该代码，传参必炸）。
+INT8_LONG_KV="${INT8_LONG_KV:-1}"
+case "$INT8_LONG_KV" in
+  0|1) ;;
+  *) echo "FATAL: INT8_LONG_KV=$INT8_LONG_KV（应为 0/1）" >&2; exit 2 ;;
+esac
+if ! grep -q '^0013-' "$HERE/series.conf" 2>/dev/null; then
+  if [ "$INT8_LONG_KV" = "1" ]; then
+    echo "[start] 注意：series.conf 未启用 0013，INT8_LONG_KV 强制回退 0（不传 --kv-cache-dtype）" >&2
+  fi
+  INT8_LONG_KV="0"
+fi
+CUSTOM_OPP_INT8_DIR="${CUSTOM_OPP_INT8_DIR:-$SRC_DIR/custom_opp_int8kv}"
+BINDING_FINGERPRINT_FILE="${BINDING_FINGERPRINT_FILE:-$SRC_DIR/.binding-fingerprint}"
 # 默认在 nope448_int8 + 0010 紧凑打包（默认模式）下固定 67793 块，消除动态 profiling ±1–2 block 抖动
 # 导致的 static_kernel 快照未命中；传 NUM_GPU_BLOCKS_OVERRIDE=0 或 auto 可回退动态 profiling。
 if [ "${NUM_GPU_BLOCKS_OVERRIDE+set}" != "set" ]; then
-  if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ] && [ "$VLLM_ASCEND_V41_COMPACT_KV_SLOTS" = "1" ]; then
+  if [ "$INT8_LONG_KV" = "1" ]; then
+    NUM_GPU_BLOCKS_OVERRIDE=""   # INT8 池字节/块与 0011 时代完全不同，先走动态 profiling，实测后固化
+  elif [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ] && [ "$VLLM_ASCEND_V41_COMPACT_KV_SLOTS" = "1" ]; then
     NUM_GPU_BLOCKS_OVERRIDE="67793"
   else
     NUM_GPU_BLOCKS_OVERRIDE=""
@@ -545,6 +562,110 @@ if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ]; then
   fi
 fi
 
+
+# ---- G64 INT8 long KV OPP + vllm_ascend_C 绑定增量构建（0013，INT8_LONG_KV=1）---
+# 只编 sparse_flash_mla_int8_kv 单算子与 _C_ascend 绑定模块；其余算子复用镜像自带
+# _cann_ops_custom。外部 OPP 经 ASCEND_CUSTOM_OPP_PATH 挂载（aclNN 符号按路径顺序
+# dlsym libcust_opapi.so，新符号只存在于外部包时自然命中；绝不覆盖 _cann_ops_custom，
+# 其 libcust_opapi.so 是全算子共享库，单算子包覆盖会冲掉其余符号）。
+if [ "$INT8_LONG_KV" = "1" ]; then
+  INT8_BINDING_SO="$SRC_DIR/vllm-ascend/vllm_ascend/vllm_ascend_C.cpython-312-aarch64-linux-gnu.so"
+  if [ "${DRY_RUN_SKIP_TREE:-0}" != "1" ]; then
+    want_int8_opp_fp=$({
+      printf 'image=%s\n' "$(image_identity)"
+      (cd "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla_int8_kv" && find . -type f | sort | xargs sha256sum) 2>/dev/null || printf 'missing\n'
+    } | sha256sum | cut -d' ' -f1)
+    if [ ! -f "$CUSTOM_OPP_INT8_DIR/.opp-fingerprint" ] \
+       || [ "$(cat "$CUSTOM_OPP_INT8_DIR/.opp-fingerprint" 2>/dev/null || true)" != "$want_int8_opp_fp" ] \
+       || [ ! -d "$CUSTOM_OPP_INT8_DIR/vendors/custom_transformer/op_impl" ]; then
+      if [ "${DRY_RUN:-0}" = "1" ]; then
+        echo "[start] DRY_RUN=1：需要编译 0013 INT8 OPP -> $CUSTOM_OPP_INT8_DIR（跳过落盘）" >&2
+      elif [ "${SKIP_OPP_BUILD:-0}" = "1" ]; then
+        echo "[start] SKIP_OPP_BUILD=1：跳过 0013 INT8 OPP 编译（仅校验补丁树）" >&2
+      else
+        echo "[start] 编译 0013 INT8 OPP（sparse_flash_mla_int8_kv，首次约 2~4 min）-> $CUSTOM_OPP_INT8_DIR"
+        mkdir -p "$CUSTOM_OPP_INT8_DIR"
+        docker run --rm --privileged --entrypoint bash \
+          -e CMAKE_BUILD_PARALLEL_LEVEL="${OPP_BUILD_JOBS:-64}" \
+          -v "$SRC_DIR/vllm-ascend/csrc:/src_csrc:ro" \
+          -v "$CUSTOM_OPP_INT8_DIR:/out:rw" \
+          "$IMAGE" -lc '
+            set -euo pipefail
+            if [ -n "${ASCEND_HOME_PATH:-}" ] && [ -f "${ASCEND_HOME_PATH}/bin/setenv.bash" ]; then
+              source "${ASCEND_HOME_PATH}/bin/setenv.bash" || true
+            fi
+            export PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}/aarch64-linux/bin:$PATH"
+            rm -rf /tmp/int8_build
+            mkdir -p /tmp/int8_build
+            cp -a /src_csrc /tmp/int8_build/csrc
+            cd /tmp/int8_build/csrc
+            ./build.sh --pkg --soc=ascend910b --ops=sparse_flash_mla_int8_kv --vendor_name=custom
+            rm -rf /out/vendors
+            ./build_out/cann-ops-transformer-custom_linux-aarch64.run --install-path=/out
+            chmod -R a+rX /out
+          '
+        printf '%s\n' "$want_int8_opp_fp" > "$CUSTOM_OPP_INT8_DIR/.opp-fingerprint"
+      fi
+    else
+      echo "[start] 复用已编译 INT8 OPP：$CUSTOM_OPP_INT8_DIR（${want_int8_opp_fp:0:12}）"
+    fi
+    # ---- vllm_ascend_C 绑定：仅 cmake 编 vllm_ascend_C target（不跑 build_aclnn 全量）----
+    want_binding_fp=$({
+      printf 'image=%s\n' "$(image_identity)"
+      sha256sum "$SRC_DIR/vllm-ascend/csrc/torch_binding.cpp" \
+                "$SRC_DIR/vllm-ascend/csrc/torch_binding_meta.cpp" \
+                "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla_int8_kv/sparse_flash_mla_int8_kv_torch_adpt.h" 2>/dev/null || printf 'missing\n'
+    } | sha256sum | cut -d' ' -f1)
+    if [ ! -f "$INT8_BINDING_SO" ] || [ ! -f "$BINDING_FINGERPRINT_FILE" ] \
+       || [ "$(cat "$BINDING_FINGERPRINT_FILE" 2>/dev/null || true)" != "$want_binding_fp" ]; then
+      if [ "${DRY_RUN:-0}" = "1" ]; then
+        echo "[start] DRY_RUN=1：需要重编 vllm_ascend_C 绑定（跳过落盘）" >&2
+      elif [ "${SKIP_BINDING_BUILD:-0}" = "1" ]; then
+        echo "[start] SKIP_BINDING_BUILD=1：跳过 vllm_ascend_C 绑定重编（注意：镜像自带 .so 无 int8 算子注册，仅调试用）" >&2
+      else
+        echo "[start] 重编 vllm_ascend_C 绑定（0013 torch_binding，首次约 3~10 min）"
+        docker run --rm --privileged --entrypoint bash \
+          -e BINDING_BUILD_JOBS="${BINDING_BUILD_JOBS:-16}" \
+          -v "$SRC_DIR/vllm-ascend:/src_va:rw" \
+          "$IMAGE" -lc '
+            set -euo pipefail
+            if [ -n "${ASCEND_HOME_PATH:-}" ] && [ -f "${ASCEND_HOME_PATH}/bin/setenv.bash" ]; then
+              source "${ASCEND_HOME_PATH}/bin/setenv.bash" || true
+            fi
+            cd /src_va
+            PYBIN=$(python3 -m pybind11 --cmakedir)
+            TORCH_NPU_PATH=$(python3 -c "import os, torch_npu; print(os.path.dirname(torch_npu.__file__))")
+            SOC_ARG="${SOC_VERSION:-ascend910b}"
+            case "$SOC_ARG" in
+              910b) SOC_ARG=ascend910b1 ;;
+              910c) SOC_ARG=ascend910_9392 ;;
+              310p) SOC_ARG=ascend310p1 ;;
+            esac
+            rm -rf /tmp/vllm_c_build
+            cmake -S . -B /tmp/vllm_c_build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/src_va/vllm_ascend \
+              -DCMAKE_PREFIX_PATH="$PYBIN" \
+              -DSOC_VERSION="$SOC_ARG" \
+              -DTORCH_NPU_PATH="$TORCH_NPU_PATH" \
+              -DASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}" \
+              -DPYTHON_EXECUTABLE="$(command -v python3)" \
+              -DPYTHON_INCLUDE_PATH="$(python3 -c "import sysconfig; print(sysconfig.get_paths()[\"include\"])")" \
+              -DFETCHCONTENT_BASE_DIR=/src_va/.deps \
+              -DCMAKE_EXPORT_COMPILE_COMMANDS=OFF
+            cmake --build /tmp/vllm_c_build --target vllm_ascend_C -j="${BINDING_BUILD_JOBS:-16}"
+            cmake --install /tmp/vllm_c_build
+          '
+        printf '%s\n' "$want_binding_fp" > "$BINDING_FINGERPRINT_FILE"
+      fi
+    else
+      echo "[start] 复用已编译 vllm_ascend_C 绑定（${want_binding_fp:0:12}）"
+    fi
+  fi
+  OPP_MOUNTS+=(-v "$CUSTOM_OPP_INT8_DIR:/workspace/custom_opp_int8kv:ro")
+  OPP_ENVS+=(-e "ASCEND_CUSTOM_OPP_PATH=/workspace/custom_opp_int8kv/vendors/custom_transformer")
+fi
+
 PGO_MOUNTS=()
 PGO_DEST_EFF=""          # 预置：PREPARE_ONLY 的收尾行会引用它（set -u）
 if [ -n "$PGO_SO" ]; then
@@ -616,6 +737,10 @@ elif [ "$MM_ENCODER_TP_MODE" != "weights" ]; then
   echo "[start] WARN: MM_ENCODER_PARALLEL=0，忽略 MM_ENCODER_TP_MODE=$MM_ENCODER_TP_MODE" >&2
 fi
 EXTRA_KV_ARGS=()
+KV_DTYPE_ARGS=()
+if [ "$INT8_LONG_KV" = "1" ]; then
+  KV_DTYPE_ARGS=(--kv-cache-dtype int8_swa_bf16)
+fi
 if [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ]; then
   EXTRA_KV_ARGS=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
 fi
@@ -685,6 +810,7 @@ RUN_ARGS=(
   "${MM_ARGS[@]}"
   "${ENCODER_ARGS[@]}"
   "${KV_ARGS[@]}"
+  "${KV_DTYPE_ARGS[@]}"
   "${EXTRA_KV_ARGS[@]}"
   "$@"     # 透传额外 vllm serve 参数，例如 KV offload：
            #   bash start-server.sh \

@@ -1,0 +1,61 @@
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 096a5402a..9d6bef007 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -978,13 +978,15 @@ class AscendConfig:
+             if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+                 raise ValueError(f"{option} requires an Ascend A2 or A3 device.")
+             parallel = vc.parallel_config
++            _kv_transfer = vc.kv_transfer_config
++            _kv_transfer_ok = _kv_transfer is not None and getattr(_kv_transfer, "kv_connector", None) == "AscendStoreConnector"
+             _attn_backend = getattr(getattr(vc, "attention_config", None), "backend", None)
+             if _attn_backend is not None and str(_attn_backend).rsplit(".", 1)[-1] == "FLASHMLA_MEGA_ATTN_DSV41":
+                 raise ValueError(f"{option} is incompatible with the FLASHMLA_MEGA_ATTN_DSV41 backend.")
+             if (
+                 parallel.pipeline_parallel_size != 1
+                 or parallel.decode_context_parallel_size != 1
+-                or vc.kv_transfer_config is not None
++                or (_kv_transfer is not None and not _kv_transfer_ok)
+                 or self.kvpp_config.size > 1
+                 or self.sparse_kv_offload_config.enabled
+             ):
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/cache_config.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/cache_config.py
+index ec3583d4e..1ea98f636 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/cache_config.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/cache_config.py
+@@ -151,6 +151,23 @@ def _get_group_spec_ratios(group: object) -> set[int | None]:
+     return {getattr(kv_cache_spec, "compress_ratio", None)}
+ 
+ 
++def _group_has_int8_long_kv(group: object) -> bool:
++    """G64 INT8 long-KV groups must not share legacy pool keys with BF16 groups.
++
++    The legacy PoolKey has no dtype/layout field, so namespace isolation is
++    carried by the cache family name instead.
++    """
++    if isinstance(group, KVCacheGroup):
++        specs = list(group.kv_cache_specs.values())
++    else:
++        kv_cache_spec = getattr(group, "kv_cache_spec", None)
++        if kv_cache_spec is None:
++            return False
++        kv_cache_specs = getattr(kv_cache_spec, "kv_cache_specs", None)
++        specs = list(kv_cache_specs.values()) if kv_cache_specs is not None else [kv_cache_spec]
++    return any(getattr(spec, "cache_dtype_str", None) == "dsv41_int8" for spec in specs)
++
++
+ def infer_group_cache_families(
+     kv_cache_groups: Sequence[object] | None,
+     compress_ratios: Sequence[int] | None,
+@@ -184,7 +201,10 @@ def infer_group_cache_families(
+                 layer_names,
+             )
+             families.append("mixed")
+-    return families
++    return [
++        f"{family}_int8g64" if _group_has_int8_long_kv(group) else family
++        for family, group in zip(families, kv_cache_groups)
++    ]
+ 
+ 
+ def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[Any] | None) -> bool:

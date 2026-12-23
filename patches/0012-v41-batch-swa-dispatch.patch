@@ -426,7 +426,7 @@ index 9dae3df22..40632d61a 100644
  from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
  from vllm_ascend.attention.utils import (
      AscendCommonAttentionMetadata,
-@@ -488,6 +491,74 @@ def build_attn_metadata(
+@@ -488,6 +491,75 @@ def build_attn_metadata(
                  dsa_builder.tq_group_block_sizes = block_sizes
              plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
              formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
@@ -445,6 +445,7 @@ index 9dae3df22..40632d61a 100644
 +            if not all(
 +                isinstance(b, AscendDSAV41SWAMetadataBuilder)
 +                and getattr(b, "_triton_slot_mapping", False)
++                and not getattr(b, "batch_swa_slot_mapping", False)
 +                and num_input_tokens <= b._max_tokens
 +                for b in builders
 +            ):
@@ -501,7 +502,7 @@ index 9dae3df22..40632d61a 100644
      for i, kv_cache_spec in enumerate(kv_cache_groups):
          # Resident/hot storage groups have no Attention metadata consumer.
          if not attn_groups[i]:
-@@ -619,6 +690,7 @@ def build_attn_metadata(
+@@ -619,6 +691,7 @@ def build_attn_metadata(
                      packed_slot_groups=packed_slot_groups,
                      v41_prefill_override=v41_prefill_override,
                      v41_smla_override=smla_override,
