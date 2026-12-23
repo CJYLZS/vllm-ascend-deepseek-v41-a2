@@ -61,7 +61,7 @@ BLOCK="${BLOCK:-128}"
 SPEC_TOKENS="${SPEC_TOKENS:-5}"
 # ---- Optional 1214/EC/multimodal feature switches (for A/B troubleshooting) --
 # 默认全开；任一功能出问题可单独关掉并重建树（start-server 会按指纹自动重建）。
-VLLM_1214_PATCH="${VLLM_1214_PATCH:-0}"       # 阶段 A 暂不启用 1214；1: vllm-1214.patch; 0: 原 vllm.patch
+VLLM_1214_PATCH="${VLLM_1214_PATCH:-0}"       # 已退休：v0.35 原生 sentinel tokenizer + renderer 已覆盖；保留变量仅为兼容（传 1 也不再应用）
 EC_PATCH="${EC_PATCH:-0}"                     # 已退休：v0.35 原生 --encoder-cache-size 覆盖；保留变量仅为兼容（传 1 也不再应用补丁）
 VLLM_TTFT_CPU_OPT_PATCH="${VLLM_TTFT_CPU_OPT_PATCH:-1}" # 1: 应用 vllm-ttft-cpu-opt.patch（DecodeStream 窗口 / validate_token_ids / block hash 快路径）; 0: 不应用
 MM_ENCODER_PARALLEL="${MM_ENCODER_PARALLEL:-1}" # 1: 应用 1001 mm-encoder 数据并行补丁; 0: 不应用
@@ -159,7 +159,9 @@ BINDING_FINGERPRINT_FILE="${BINDING_FINGERPRINT_FILE:-$SRC_DIR/.binding-fingerpr
 # 导致的 static_kernel 快照未命中；传 NUM_GPU_BLOCKS_OVERRIDE=0 或 auto 可回退动态 profiling。
 if [ "${NUM_GPU_BLOCKS_OVERRIDE+set}" != "set" ]; then
   if [ "$INT8_LONG_KV" = "1" ]; then
-    NUM_GPU_BLOCKS_OVERRIDE=""   # INT8 池字节/块与 0011 时代完全不同，先走动态 profiling，实测后固化
+    # #23515 G64 INT8（256 KiB/块，524K 实测 profiling 69415 块、SK=0 余 1.45 GiB）；
+    # 固定 68000 块（留 ~1.5 GiB SK=1 HBM 缓冲、容量 6.42M tokens / 12.25x），消除 ±1 块抖动导致 0008 快照未命中。
+    NUM_GPU_BLOCKS_OVERRIDE="68000"
   elif [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ] && [ "$VLLM_ASCEND_V41_COMPACT_KV_SLOTS" = "1" ]; then
     NUM_GPU_BLOCKS_OVERRIDE="67793"
   else
@@ -323,11 +325,8 @@ series_fingerprint() {
         echo "MISSING $f"
       fi
     done
-    if [ "$VLLM_1214_PATCH" = "1" ]; then
-      (cd "$HERE" && md5sum "vllm-1214.patch" 2>/dev/null)
-    else
-      (cd "$HERE" && md5sum "vllm.patch" 2>/dev/null)
-    fi
+    # vllm-1214.patch 已退休，恒走 vllm.patch
+    (cd "$HERE" && md5sum "vllm.patch" 2>/dev/null)
     if [ "$EC_PATCH" = "1" ]; then
       (cd "$HERE" && md5sum "vllm-ec.patch" 2>/dev/null)
     fi
@@ -432,10 +431,9 @@ if [ "$need_prepare" = "1" ]; then
     | tar -xf - -C "$SRC_DIR"
 
   if [ "$VLLM_1214_PATCH" = "1" ]; then
-    VLLM_PATCH_FILE="$HERE/vllm-1214.patch"
-  else
-    VLLM_PATCH_FILE="$HERE/vllm.patch"
+    echo "[start]   注意：VLLM_1214_PATCH=1 已无效（vllm-1214 退休），恒走 vllm.patch" >&2
   fi
+  VLLM_PATCH_FILE="$HERE/vllm.patch"
   [ -f "$VLLM_PATCH_FILE" ] || { echo "FATAL: 缺补丁 $VLLM_PATCH_FILE" >&2; exit 1; }
   # 按 series.conf 顺序逐个应用（分层：0xxx 优化 / 1xxx KV offload）
   while read -r pf; do
