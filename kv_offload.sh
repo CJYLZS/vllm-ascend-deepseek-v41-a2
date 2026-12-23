@@ -186,7 +186,7 @@ EOF
 # 就是读到别人的 KV。日志不报错，所以必须前置拦。
 #
 # ★ 这道闸门判的是"**那行代码在不在**"，不关心是谁写的：
-#   v0300 分支起上游 1b06b6cc6 已自带该修复；v0.34.0rc1 仍在
+#   v0300 分支起上游 1b06b6cc6 已自带该修复；v0.35.0rc1 仍在
 #   pool_scheduler.py:475（`_process_new_request` 首行）。所以我们自己的 0101
 #   退役了、这道闸门却仍然有意义 —— 将来换基座时若上游把这一行改掉/挪走，
 #   它照样会在起服前拦住，而不是等抢占发生后静默算错。
@@ -204,7 +204,7 @@ kv_offload_require_tree_fix() {
     if grep -q '_preempted_req_ids\.discard(request\.req_id)' "$f"; then
       # start-server.sh 先校验一次、serve.sh 再兜底一次（两人都可能单独被调用），
       # 成功行只说一次；export 让子进程也看到这个标记。
-      [ "${KV_TREE_FIX_VERIFIED:-0}" = "1" ] || echo "[kv] 挂载树含 MRV2 抢占恢复修复（v0300 起由上游 1b06b6cc6 提供；v0.34 原样保留）"
+      [ "${KV_TREE_FIX_VERIFIED:-0}" = "1" ] || echo "[kv] 挂载树含 MRV2 抢占恢复修复（v0300 起由上游 1b06b6cc6 提供；v0.35 原样保留）"
       KV_TREE_FIX_VERIFIED=1; export KV_TREE_FIX_VERIFIED
       return 0
     fi

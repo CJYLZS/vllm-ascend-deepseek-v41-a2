@@ -1,6 +1,8 @@
+diff --git a/vllm_ascend/models/deepseek_v41/vision.py b/vllm_ascend/models/deepseek_v41/vision.py
+index ca6542ae8..382df2fec 100644
 --- a/vllm_ascend/models/deepseek_v41/vision.py
 +++ b/vllm_ascend/models/deepseek_v41/vision.py
-@@ -123,6 +123,9 @@
+@@ -123,6 +123,9 @@ class DeepseekV41Aligner(nn.Module):
      def __init__(self, config):
          super().__init__()
          self.downsample_ratio = config.vision_downsample_ratio
@@ -10,6 +12,8 @@
          in_dim = config.vision_dim * self.downsample_ratio**2
          self.w1 = nn.Linear(in_dim, config.hidden_size)
          self.w2 = nn.Linear(config.hidden_size, config.hidden_size)
+diff --git a/vllm_ascend/models/deepseek_v41/vl_model.py b/vllm_ascend/models/deepseek_v41/vl_model.py
+index 303f9573b..bc2c6d2f9 100644
 --- a/vllm_ascend/models/deepseek_v41/vl_model.py
 +++ b/vllm_ascend/models/deepseek_v41/vl_model.py
 @@ -3,9 +3,11 @@
@@ -24,7 +28,7 @@
  from vllm.model_executor.model_loader.weight_utils import default_weight_loader
  from vllm.model_executor.models.interfaces import (
      MultiModalEmbeddings,
-@@ -15,6 +17,8 @@
+@@ -15,6 +17,8 @@ from vllm.model_executor.models.interfaces import (
      SupportsPP,
  )
  from vllm.model_executor.models.utils import is_pp_missing_parameter, maybe_prefix
@@ -33,7 +37,7 @@
  
  # Upstream #56741 normalized the V4.1 model package name from deepseek_v4_1
  # to deepseek_v41.
-@@ -64,6 +68,7 @@
+@@ -64,6 +68,7 @@ class AscendDeepseekV41ForCausalLM(
  
      # Engram history and vision MoE routing also consume the original token IDs.
      requires_raw_input_tokens = True
@@ -41,7 +45,7 @@
      packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
      language_model_cls = AscendDeepseekV41LLMForCausalLM
  
-@@ -184,6 +189,50 @@
+@@ -186,6 +191,50 @@ class AscendDeepseekV41ForCausalLM(
          span[types == IMAGE] = image_embeds
          return span
  
@@ -92,15 +96,10 @@
      def _process_image_input(
          self,
          patches: torch.Tensor,
-@@ -192,15 +241,35 @@
-         types: torch.Tensor,
-     ) -> tuple[torch.Tensor, ...]:
-         assert self.aligner is not None, "Image processing requires an enabled vision tower"
-+        grids = vit_grid.tolist()
-+        llm_grids = llm_grid.tolist()
-+        image_grids = list(zip(grids, llm_grids, strict=True))
-+        if not image_grids:
-+            return ()
+@@ -200,6 +249,24 @@ class AscendDeepseekV41ForCausalLM(
+         image_grids = list(zip(grids, llm_grids, strict=True))
+         if not image_grids:
+             return ()
 +        if (
 +            len(image_grids) > 1
 +            and self.multimodal_config.mm_encoder_tp_mode == "data"
@@ -119,18 +118,6 @@
 +                )
 +                span_offset += span_len
 +            return tuple(embeds)
-+        # Default weights mode and single-image path stay unchanged.
-         patches = patches.to(self.aligner.w1.weight.dtype)
--        embeds: list[torch.Tensor] = []
-+        embeds = []
-         vit_offset = 0
-         span_offset = 0
--        for (n_vit_h, n_vit_w), (n_llm_h, n_llm_w) in zip(
--            vit_grid.tolist(),
--            llm_grid.tolist(),
--            strict=True,
--        ):
-+        for (n_vit_h, n_vit_w), (n_llm_h, n_llm_w) in image_grids:
-             n_vit = n_vit_h * n_vit_w
-             span_len = n_llm_h * (n_llm_w + 1) + 2
-             image_embeds = self._encode_image(
+ 
+         if len(grids) == 1:
+             h, w = grids[0]

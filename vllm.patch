@@ -1,8 +1,8 @@
 diff --git a/vllm/tokenizers/deepseek_v41_encoding.py b/vllm/tokenizers/deepseek_v41_encoding.py
-index 6851d42..09b7a1e 100644
+index 7a0d12e..b6ea012 100644
 --- a/vllm/tokenizers/deepseek_v41_encoding.py
 +++ b/vllm/tokenizers/deepseek_v41_encoding.py
-@@ -168,6 +168,73 @@ def sort_tool_results_by_call_order(
+@@ -182,6 +182,73 @@ def sort_tool_results_by_call_order(
  
  SYSTEM_SP_TOKEN = "<｜System｜>"
  
@@ -76,7 +76,7 @@ index 6851d42..09b7a1e 100644
  tool_calls_block_name: str = " calls"
  tool_call_tag_name: str = " invoke"
  tool_parameter_tag_name: str = " parameter"
-@@ -363,10 +430,10 @@ def render_message(
+@@ -413,10 +480,10 @@ def render_message(
              )
  
      elif role == "developer":
@@ -91,7 +91,7 @@ index 6851d42..09b7a1e 100644
  
          if tools:
              content_developer += "\n\n" + render_tools(tools)
-@@ -550,6 +617,11 @@ def encode_messages(
+@@ -625,6 +692,11 @@ def encode_messages(
  
      full_messages = context + messages
  

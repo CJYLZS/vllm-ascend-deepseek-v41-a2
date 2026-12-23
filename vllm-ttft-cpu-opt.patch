@@ -1,8 +1,8 @@
 diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
-index bb305ec..a0168f4 100644
+index 9cafbb9..f728eb4 100644
 --- a/vllm/renderers/base.py
 +++ b/vllm/renderers/base.py
-@@ -4,6 +4,7 @@ import asyncio
+@@ -5,6 +5,7 @@ import copy
  import time
  import weakref
  from abc import ABC, abstractmethod
@@ -10,15 +10,15 @@ index bb305ec..a0168f4 100644
  from collections.abc import Mapping, Sequence
  from concurrent.futures import Executor, Future, ThreadPoolExecutor
  from contextlib import ExitStack
-@@ -12,6 +13,7 @@ from functools import cached_property
+@@ -13,6 +14,7 @@ from functools import cached_property
  from threading import Lock
- from typing import TYPE_CHECKING, Any, Generic, overload
+ from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
  
 +import numpy as np
  from typing_extensions import TypeVar
  
  from vllm.exceptions import VLLMValidationError
-@@ -74,6 +76,7 @@ if TYPE_CHECKING:
+@@ -77,6 +79,7 @@ if TYPE_CHECKING:
  
  logger = init_logger(__name__)
  
@@ -26,16 +26,13 @@ index bb305ec..a0168f4 100644
  
  _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
  
-@@ -461,8 +464,16 @@ class BaseRenderer(ABC, Generic[_T]):
+@@ -511,8 +514,13 @@ class BaseRenderer(ABC, Generic[_T]):
          if not token_ids:
              return
  
 -        max_input_id = max(token_ids)
 -        min_input_id = min(token_ids)
-+        if (
-+            isinstance(token_ids, array)
-+            and token_ids.typecode in _INTEGER_ARRAY_TYPECODES
-+        ):
++        if isinstance(token_ids, array) and token_ids.typecode in _INTEGER_ARRAY_TYPECODES:
 +            arr = np.frombuffer(token_ids, dtype=token_ids.typecode)
 +            max_input_id = int(arr.max())
 +            min_input_id = int(arr.min())
@@ -46,7 +43,7 @@ index bb305ec..a0168f4 100644
          # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while
          # self.model_config.get_vocab_size() is the model’s vocab size.
 diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
-index 8cec22a..8636467 100644
+index 9dc9865..9e5b63b 100644
 --- a/vllm/v1/core/kv_cache_utils.py
 +++ b/vllm/v1/core/kv_cache_utils.py
 @@ -7,7 +7,9 @@ import hashlib
@@ -56,7 +53,7 @@ index 8cec22a..8636467 100644
 +from array import array
  from collections.abc import Callable, Iterable, Iterator, Sequence
 +from hashlib import sha256 as _openssl_sha256
- from dataclasses import dataclass, field, replace
+ from dataclasses import dataclass, field
  from typing import (
      TYPE_CHECKING,
 @@ -24,7 +26,9 @@ from vllm import envs
@@ -67,10 +64,10 @@ index 8cec22a..8636467 100644
 +from vllm.utils.hashing import sha256 as _vllm_sha256, xxhash, xxhash_cbor
 +
 +_FAST_INT32_SHA256_DOMAIN = b"vllm_i32_v1"
- from vllm.utils.math_utils import cdiv
  from vllm.v1.kv_cache_interface import (
      KVCacheConfig,
-@@ -966,6 +970,8 @@ def get_request_block_hasher(
+     KVCacheGroup,
+@@ -1030,6 +1034,8 @@ def get_request_block_hasher(
      covers the block and those tokens.
      """
  
@@ -79,16 +76,12 @@ index 8cec22a..8636467 100644
      def request_block_hasher(request: Request) -> list[BlockHash]:
          start_token_idx = len(request.block_hashes) * hash_block_size
          num_tokens = request.num_tokens - num_hash_lookahead_tokens
-@@ -974,6 +980,34 @@ def get_request_block_hasher(
+@@ -1038,6 +1044,30 @@ def get_request_block_hasher(
              # Early stop when there no new full blocks created.
              return []
  
 +        tokens = request._all_token_ids
-+        is_i32_buf = (
-+            use_fast_sha256
-+            and isinstance(tokens, array)
-+            and tokens.typecode == "i"
-+        )
++        is_i32_buf = use_fast_sha256 and isinstance(tokens, array) and tokens.typecode == "i"
 +        has_extra_sources = (
 +            bool(request.mm_features)
 +            or request.lora_request is not None
@@ -114,7 +107,7 @@ index 8cec22a..8636467 100644
          curr_mm_idx = 0
          mm_features = request.mm_features
          if start_token_idx > 0 and mm_features:
-@@ -988,6 +1022,10 @@ def get_request_block_hasher(
+@@ -1052,6 +1082,10 @@ def get_request_block_hasher(
          prev_block_hash_value = (
              request.block_hashes[-1] if request.block_hashes else None
          )
@@ -125,7 +118,7 @@ index 8cec22a..8636467 100644
          new_block_hashes: list[BlockHash] = []
          while True:
              end_token_idx = start_token_idx + hash_block_size
-@@ -1018,12 +1056,20 @@ def get_request_block_hasher(
+@@ -1082,12 +1116,18 @@ def get_request_block_hasher(
                  )
  
              # Compute the hash of the current block.
@@ -143,39 +136,10 @@ index 8cec22a..8636467 100644
 +                h.update(mv[byte_off : byte_off + step_bytes])
 +                block_hash = BlockHash(h.digest())
 +            else:
-+                block_tokens = token_slice(
-+                    tokens, start_token_idx, end_token_idx
-+                )
++                block_tokens = token_slice(tokens, start_token_idx, end_token_idx)
 +                block_hash = hash_block_tokens(
 +                    caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys
 +                )
  
              new_block_hashes.append(block_hash)
              start_token_idx += hash_block_size
-diff --git a/vllm/v1/engine/detokenizer.py b/vllm/v1/engine/detokenizer.py
-index bee2d07..34288ae 100644
---- a/vllm/v1/engine/detokenizer.py
-+++ b/vllm/v1/engine/detokenizer.py
-@@ -22,6 +22,7 @@ logger = init_logger(__name__)
- 
- # Error string from https://github.com/huggingface/tokenizers/blob/909fdde2a4ffedd9295206f705eb612be2a91b12/tokenizers/src/tokenizer/mod.rs#L1042
- INVALID_PREFIX_ERR_MSG = "Invalid prefix encountered"
-+_DECODE_STREAM_PREFIX_WINDOW = 32
- 
- 
- def uses_fast_detokenizer(tokenizer: TokenizerLike) -> bool:
-@@ -194,8 +195,13 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
-         # Look up DecodeStream on the module so backend patches (e.g. the
-         # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
-         # are honored regardless of import order.
-+        prompt_ids = request.prompt_token_ids
-+        if prompt_ids is not None and len(prompt_ids) > _DECODE_STREAM_PREFIX_WINDOW:
-+            prompt_ids = prompt_ids[-_DECODE_STREAM_PREFIX_WINDOW:]
-+        if prompt_ids is not None and not isinstance(prompt_ids, list):
-+            prompt_ids = list(prompt_ids)
-         self.stream = tokenizers.decoders.DecodeStream(
--            ids=request.prompt_token_ids,
-+            ids=prompt_ids,
-             skip_special_tokens=self.skip_special_tokens,
-         )
- 

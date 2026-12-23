@@ -1,9 +1,9 @@
 diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/models/deepseek_v41/engram/layer.py
-index 9b5a12b7a..5566d76ed 100644
+index 0e7a4180c..4edeab0b1 100644
 --- a/vllm_ascend/models/deepseek_v41/engram/layer.py
 +++ b/vllm_ascend/models/deepseek_v41/engram/layer.py
 @@ -6,8 +6,15 @@
- [Side-Effect Policy] Return new hidden states; leave lookup rows/weights intact.
+ [Side-Effect Policy] Gate results are returned in a separate output tensor.
  """
  
 +import os
@@ -32,9 +32,9 @@ index 9b5a12b7a..5566d76ed 100644
 +_ENGRAM_WKV_TP = os.environ.get("VLLM_ASCEND_V41_ENGRAM_WKV_TP", "0") == "1"
 +
  
- class AscendEngram(nn.Module):
-     """Consume rows prepared by the v1 runner in the checkpoint residual basis."""
-@@ -25,14 +41,30 @@ class AscendEngram(nn.Module):
+ @torch.library.custom_op("vllm_ascend::dsv41_hbm_engram_gate", mutates_args=())
+ def hbm_engram_gate(
+@@ -50,18 +66,38 @@ class AscendEngram(nn.Module):
          self.dim = config.hidden_size
          self.hc_mult = config.hc_mult
          self.eps = config.rms_norm_eps
@@ -73,10 +73,24 @@ index 9b5a12b7a..5566d76ed 100644
          self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
          self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
  
-@@ -44,6 +76,10 @@ class AscendEngram(nn.Module):
+     def supports_packed_lookup(self) -> bool:
++        if getattr(self, "_wkv_tp", 1) > 1:
++            # TP-sharded wkv is a plain nn.Linear without quant_method; the
++            # packed (tuple-rows) lookup path cannot run on it.
++            return False
+         from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+ 
+         method = self.wkv.quant_method
+@@ -77,11 +113,16 @@ class AscendEngram(nn.Module):
          rotation: torch.Tensor | None,
      ) -> torch.Tensor:
-         kv = self.wkv(rows)
+         if isinstance(rows, tuple):
++            assert self._wkv_tp == 1, "packed tuple-rows lookup requires the replicated wkv path"
+             kv = self.wkv.quant_method.apply(self.wkv, rows, bias=None)
+             if hasattr(self, "hbm_gate_weight"):
+                 return hbm_engram_gate(hidden_states, kv, self.hbm_gate_weight, token_mask, self.eps)
+         else:
+             kv = self.wkv(rows)
 +        if self._wkv_tp > 1:
 +            # Output-dimension shard -> full width. Every element still comes
 +            # from a single matmul, so this is bit-identical to the replica path.
@@ -85,19 +99,18 @@ index 9b5a12b7a..5566d76ed 100644
              profile = get_current_hardware_profile()
              if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):
 diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
-index 5cf0029d4..a574d373f 100644
+index 9d2c1f139..ad3f8a9e6 100644
 --- a/vllm_ascend/models/deepseek_v41/indexer.py
 +++ b/vllm_ascend/models/deepseek_v41/indexer.py
-@@ -2,6 +2,8 @@
- # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
- """V4.1 index projections, quantized QLI and cross-layer candidate selection."""
+@@ -3,6 +3,7 @@
+ """V4.1 index projections, MQA and cross-layer candidate selection."""
  
+ import logging
 +import os
-+
  from collections.abc import Callable
+ from dataclasses import dataclass
  from typing import cast
- 
-@@ -37,6 +39,18 @@ from vllm_ascend.worker.device_metadata import (
+@@ -40,6 +41,18 @@ from vllm_ascend.worker.device_metadata import (
      wait_for_device_metadata,
  )
  
@@ -114,9 +127,9 @@ index 5cf0029d4..a574d373f 100644
 +_QLI_NO_CANDIDATE = os.environ.get("VLLM_ASCEND_V41_QLI_NO_CANDIDATE", "0") == "1"
 +
  _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
- 
- 
-@@ -261,6 +275,12 @@ class DeepseekV41Indexer(nn.Module):
+ _logger = logging.getLogger(__name__)
+ _audited = set()
+@@ -276,6 +289,12 @@ class DeepseekV41Indexer(nn.Module):
          block IDs only within this forward. Query quantization and position
          ordering stay outside the native QLI/candidate operator.
          """
@@ -130,7 +143,7 @@ index 5cf0029d4..a574d373f 100644
          topk = self.index_topk
          if query.shape[0] == 0:
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
-index 936ed0296..b2064b115 100644
+index 170a17950..29d194776 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
 @@ -8,6 +8,7 @@
@@ -141,18 +154,17 @@ index 936ed0296..b2064b115 100644
  import typing
  from collections.abc import Callable, Iterable
  from contextlib import ExitStack, contextmanager
-@@ -133,6 +134,10 @@ from .engram.shared_pool import rollback_shared_engram
- from .engram_lifecycle import close_engram_on_init_failure
- from .indexer import DeepseekV41Indexer
+@@ -166,6 +167,9 @@ if TYPE_CHECKING:
+ 
+     from .engram.shared_rdma import RemoteReader, ShardedRemoteReader
  
 +# [ENGRAM-WKV-TP] Mirrors models/deepseek_v41/engram/layer.py: the gate
 +# projection is sharded along its output dimension instead of replicated.
 +_ENGRAM_WKV_TP = os.environ.get("VLLM_ASCEND_V41_ENGRAM_WKV_TP", "0") == "1"
-+
  
  def _retain_local_engram_tables(model):
      """Keep earlier buffers reachable without starting a collective."""
-@@ -2232,8 +2237,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
+@@ -2829,8 +2833,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
          if not self.model.has_engram:
              return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
          try:
@@ -167,7 +179,7 @@ index 936ed0296..b2064b115 100644
              )
          except EngramSharedLoadError as load_error:
              # Every rank in the sharing group observed the error before this
-@@ -2242,6 +2252,15 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
+@@ -2839,6 +2848,15 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
              raise
          return loaded
  
@@ -184,7 +196,7 @@ index 936ed0296..b2064b115 100644
          self.expert_weights = []
  
 diff --git a/vllm_ascend/ops/fused_moe/token_dispatcher.py b/vllm_ascend/ops/fused_moe/token_dispatcher.py
-index f7194cb09..39c02c4f3 100644
+index 4fcf4fec1..7768aed9c 100644
 --- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
 +++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
 @@ -20,6 +20,7 @@
@@ -195,7 +207,7 @@ index f7194cb09..39c02c4f3 100644
  from abc import ABC, abstractmethod
  from typing import Generic
  
-@@ -53,6 +54,85 @@ from vllm_ascend.quantization.quant_type import QuantType
+@@ -54,6 +55,85 @@ from vllm_ascend.quantization.quant_type import QuantType
  from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
  from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_across_dp_group
  
@@ -281,7 +293,7 @@ index f7194cb09..39c02c4f3 100644
  EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
  EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
  
-@@ -422,10 +502,20 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
+@@ -434,10 +514,20 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
  
          if expert_map is not None:
              global_num_experts = len(expert_map) + global_redundant_expert_num
@@ -305,21 +317,20 @@ index f7194cb09..39c02c4f3 100644
              first_expert_idx = 0
              last_expert_idx = self.num_experts_local
 diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
-index fc213ad5d..bfd0bab9a 100644
+index 8f9825de2..63c6fe2b0 100644
 --- a/vllm_ascend/ops/rope_dsv4.py
 +++ b/vllm_ascend/ops/rope_dsv4.py
-@@ -9,6 +9,8 @@ import torch_npu
+@@ -9,6 +9,7 @@ import torch_npu
  from vllm.config import VllmConfig
  from vllm.platforms import current_platform
  
 +from vllm_ascend import envs
-+
+ from vllm_ascend.utils import speculator_uses_target_hidden_states
  
- class RopeGlobalState:
-     def __init__(self):
-@@ -155,6 +157,21 @@ def get_cos_and_sin_dsa(
-                 buf_cos, buf_sin = group_buffers
-                 num_tokens = pos_tensor.size(0)
+ _ROPE_RUNTIME_VIEW_CACHE_SIZE = 32
+@@ -178,6 +179,22 @@ def get_cos_and_sin_dsa(
+                     views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
+                     views_by_size[num_tokens] = views
  
 +                if envs.VLLM_ASCEND_ROPE_INDEX_SELECT and pos_tensor.ndim == 1:
 +                    # Experimental: avoid expanding one row index per rotary
@@ -328,9 +339,10 @@ index fc213ad5d..bfd0bab9a 100644
 +                    indices = (
 +                        pos_tensor if pos_tensor.dtype in (torch.int32, torch.int64) else pos_tensor.to(torch.long)
 +                    )
-+                    target_cos = buf_cos if draft_index is None else buf_cos[draft_index - 1]
-+                    target_sin = buf_sin if draft_index is None else buf_sin[draft_index - 1]
-+                    out_cos, out_sin = target_cos[:num_tokens], target_sin[:num_tokens]
++                    # v0.35: buf_cos/buf_sin already point at this draft slot
++                    # (spec_buffers[draft_index - 1] above), and `views` is the
++                    # cached [..num_tokens] prefix of the same buffers.
++                    out_cos, out_sin = views
 +                    torch.index_select(full_rope_cos, 0, indices, out=out_cos)
 +                    torch.index_select(full_rope_sin, 0, indices, out=out_sin)
 +                    batch_result[config_key][group_name] = (out_cos, out_sin)

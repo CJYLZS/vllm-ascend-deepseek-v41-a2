@@ -1,9 +1,9 @@
 diff --git a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py b/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
-index 0478e4506..dbf7ea484 100644
+index e99257fb9..1fe579036 100644
 --- a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
 +++ b/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
-@@ -8,6 +8,12 @@ import torch
- from vllm.triton_utils import tl, triton
+@@ -16,6 +16,12 @@ if TYPE_CHECKING:
+ _SLOT_BLOCK_SIZE = 256
  
  
 +def _page_log2(page_size: int) -> int:
@@ -15,7 +15,7 @@ index 0478e4506..dbf7ea484 100644
  @triton.jit(
      do_not_specialize=[
          "num_tokens",
-@@ -32,36 +38,53 @@ def _build_packed_cache_slot_mapping_kernel(
+@@ -40,36 +46,53 @@ def _build_packed_cache_slot_mapping_kernel(
      PAGE_SIZE: tl.constexpr,
      COMPRESS_RATIO: tl.constexpr,
      BLOCK_SIZE: tl.constexpr,
@@ -81,16 +81,16 @@ index 0478e4506..dbf7ea484 100644
  
  
  def build_packed_cache_slot_mapping(
-@@ -86,6 +109,8 @@ def build_packed_cache_slot_mapping(
+@@ -94,6 +117,8 @@ def build_packed_cache_slot_mapping(
      """
      if compress_ratio not in (1, 2):
          raise ValueError("compress_ratio must be 1 or 2")
 +    if page_size <= 0:
 +        raise ValueError("page_size must be positive")
      if num_tokens:
-         block_size = 256
+         block_size = _SLOT_BLOCK_SIZE
          _build_packed_cache_slot_mapping_kernel[(triton.cdiv(num_tokens, block_size),)](
-@@ -104,5 +129,7 @@ def build_packed_cache_slot_mapping(
+@@ -112,6 +137,8 @@ def build_packed_cache_slot_mapping(
              PAGE_SIZE=page_size,
              COMPRESS_RATIO=compress_ratio,
              BLOCK_SIZE=block_size,
@@ -98,3 +98,28 @@ index 0478e4506..dbf7ea484 100644
 +            SLOTS_ARE_INT32=slots.dtype == torch.int32,
          )
      return coordinates_output, flat_output
+ 
+@@ -132,6 +159,7 @@ def _build_packed_cache_slot_mapping_batch_kernel(
+     COMPRESS_RATIO: tl.constexpr,
+     SLOTS_ARE_INT32: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
++    PAGE_LOG2: tl.constexpr,
+ ):
+     # Each group owns its slot inputs and persistent output buffers. Request
+     # coordinates and compression policy are shared across this launch.
+@@ -158,6 +186,8 @@ def _build_packed_cache_slot_mapping_batch_kernel(
+         PAGE_SIZE,
+         COMPRESS_RATIO,
+         BLOCK_SIZE,
++        PAGE_LOG2,
++        SLOTS_ARE_INT32,
+     )
+ 
+ 
+@@ -287,5 +317,6 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
+             COMPRESS_RATIO=first.compress_ratio,
+             SLOTS_ARE_INT32=first.slots.dtype == torch.int32,
+             BLOCK_SIZE=_SLOT_BLOCK_SIZE,
++            PAGE_LOG2=_page_log2(first.page_size),
+         )
+     entries.clear()

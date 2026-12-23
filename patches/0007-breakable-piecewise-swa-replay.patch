@@ -1,6 +1,8 @@
+diff --git a/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py b/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py
+index 9c38a2ed4..d79bf6f1f 100644
 --- a/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py
 +++ b/vllm_ascend/models/deepseek_v41/decoder_replay_layers.py
-@@ -6,6 +6,7 @@
+@@ -6,6 +6,7 @@ from contextlib import AbstractContextManager
  from typing import TYPE_CHECKING
  
  import torch
@@ -8,7 +10,7 @@
  from vllm.config import CUDAGraphMode, VllmConfig
  from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
  from vllm.forward_context import get_forward_context
-@@ -174,7 +175,10 @@
+@@ -194,7 +195,10 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
          return None
      if model.use_sequence_parallel or parallel.decode_context_parallel_size > 1 or parallel.use_ubatching:
          reason = "SP, DCP and microbatching need a separate replay layout"
@@ -20,11 +22,13 @@
          reason = "replay prefill requires eager execution; use NONE or FULL_DECODE_ONLY"
      elif any(layer > cut for layer in model.config.engram_layer_ids):
          reason = "an Engram layer follows the last KV source"
+diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
+index 29d194776..06e78fdc3 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
-@@ -2192,17 +2192,28 @@
-         engram_valid_token_count=None,
-     ):
+@@ -2788,17 +2788,28 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
+         if self.use_flashmla:
+             self.model.shared_attention_state.begin_flashmla_forward()
          if engram_query_start_loc is not None:
 -            with self.model.captured_engram_inputs(
 -                input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
@@ -62,19 +66,3 @@
          return self.model(
              input_ids,
              positions,
---- a/vllm_ascend/worker/v2/aclgraph_utils.py
-+++ b/vllm_ascend/worker/v2/aclgraph_utils.py
-@@ -123,6 +123,13 @@
-         if super().needs_capture():
-             set_graph_params(self.capture_sizes)
- 
-+    def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
-+        if self.use_breakable_cg:
-+            prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
-+            if prepare_engram is not None:
-+                prepare_engram()
-+        return super().run_pw_graph(model, model_inputs)
-+
-     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-         """Override run_fullgraph to update full graph params in run_fullgraph."""
-         num_tokens = desc.num_tokens

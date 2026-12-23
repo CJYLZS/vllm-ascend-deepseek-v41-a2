@@ -1,5 +1,5 @@
 diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
-index a81b8b7..d89a139 100644
+index a81b8b75a..d89a13944 100644
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
 @@ -48,6 +48,18 @@ def _bool_env(name: str, default: bool) -> bool:

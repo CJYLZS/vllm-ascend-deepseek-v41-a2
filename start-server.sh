@@ -61,8 +61,8 @@ BLOCK="${BLOCK:-128}"
 SPEC_TOKENS="${SPEC_TOKENS:-5}"
 # ---- Optional 1214/EC/multimodal feature switches (for A/B troubleshooting) --
 # 默认全开；任一功能出问题可单独关掉并重建树（start-server 会按指纹自动重建）。
-VLLM_1214_PATCH="${VLLM_1214_PATCH:-1}"       # 1: vllm-1214.patch; 0: 原 vllm.patch
-EC_PATCH="${EC_PATCH:-1}"                     # 1: 应用 vllm-ec.patch 并传 encoder env; 0: 不应用
+VLLM_1214_PATCH="${VLLM_1214_PATCH:-0}"       # 阶段 A 暂不启用 1214；1: vllm-1214.patch; 0: 原 vllm.patch
+EC_PATCH="${EC_PATCH:-0}"                     # 已退休：v0.35 原生 --encoder-cache-size 覆盖；保留变量仅为兼容（传 1 也不再应用补丁）
 VLLM_TTFT_CPU_OPT_PATCH="${VLLM_TTFT_CPU_OPT_PATCH:-1}" # 1: 应用 vllm-ttft-cpu-opt.patch（DecodeStream 窗口 / validate_token_ids / block hash 快路径）; 0: 不应用
 MM_ENCODER_PARALLEL="${MM_ENCODER_PARALLEL:-1}" # 1: 应用 1001 mm-encoder 数据并行补丁; 0: 不应用
 MM_ENCODER_TP_MODE="${MM_ENCODER_TP_MODE:-data}" # data | weights（仅 MM_ENCODER_PARALLEL=1 时生效）
@@ -131,6 +131,14 @@ case "${VLLM_ASCEND_V41_LONG_KV_QUANT,,}" in
   nope448_int8) VLLM_ASCEND_V41_LONG_KV_QUANT="nope448_int8" ;;
   *) echo "FATAL: VLLM_ASCEND_V41_LONG_KV_QUANT=$VLLM_ASCEND_V41_LONG_KV_QUANT（应为 nope448_int8 或 off/none）" >&2; exit 2 ;;
 esac
+# 0011 未进 series 时（如阶段 A）强制 none 并跳过 OPP 构建，避免误建原生算子：
+# 否则下面的指纹/构建块会对未打补丁的 sparse_flash_mla_vllm 白建一份 OPP 或误报。
+if ! grep -q '^0011-' "$HERE/series.conf" 2>/dev/null; then
+  if [ "${VLLM_ASCEND_V41_LONG_KV_QUANT+x}" = "x" ] && [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" != "none" ]; then
+    echo "[start] 注意：series.conf 未启用 0011，VLLM_ASCEND_V41_LONG_KV_QUANT=$VLLM_ASCEND_V41_LONG_KV_QUANT 强制回退 none（跳过 OPP 构建）" >&2
+  fi
+  VLLM_ASCEND_V41_LONG_KV_QUANT="none"
+fi
 CUSTOM_OPP_DIR="${CUSTOM_OPP_DIR:-$SRC_DIR/custom_opp_smla_kv8}"
 # 默认在 nope448_int8 + 0010 紧凑打包（默认模式）下固定 67793 块，消除动态 profiling ±1–2 block 抖动
 # 导致的 static_kernel 快照未命中；传 NUM_GPU_BLOCKS_OVERRIDE=0 或 auto 可回退动态 profiling。
@@ -160,7 +168,7 @@ source "$HERE/kv_offload.sh"
 # - 如需回退纯 decode 捕获并多留 ~135K KV tokens，可设 CUDAGRAPH_MODE=FULL_DECODE_ONLY。
 CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-FULL_AND_PIECEWISE}"
 PREFILL_CUDAGRAPH_SIZES="${PREFILL_CUDAGRAPH_SIZES:-16,32,64,128,144,192,256,512}"
-DECODE_CUDAGRAPH_REQ_SIZES="${DECODE_CUDAGRAPH_REQ_SIZES:-1,2,3,4,5,6,8,10,12,14,16,20,24,28,32}"
+DECODE_CUDAGRAPH_REQ_SIZES="${DECODE_CUDAGRAPH_REQ_SIZES:-1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,28,32}"
 # decode 兼容桶表（仅 CUDAGRAPH_MODE=FULL_DECODE_ONLY 等非 PIECEWISE 模式使用）：上游 27 桶 + 补 7 个 6N。
 CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES:-1,2,4,8,16,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192}"
 
@@ -432,14 +440,10 @@ if [ "$need_prepare" = "1" ]; then
     patch -p1 -d "$SRC_DIR/vllm" < "$VLLM_PATCH_FILE" || { echo "FATAL: patch 失败 $VLLM_PATCH_FILE" >&2; exit 1; }
   fi
   echo "[start]   applied $(basename "$VLLM_PATCH_FILE")"
+  # vllm-ec.patch 已退休（v0.35 原生 --encoder-cache-size 已覆盖 CACHE 旋钮）：
+  # EC_PATCH 仅保留兼容，不再应用补丁、不再注入 VLLM_ENCODER_* env。
   if [ "$EC_PATCH" = "1" ]; then
-    [ -f "$HERE/vllm-ec.patch" ] || { echo "FATAL: 缺补丁 $HERE/vllm-ec.patch" >&2; exit 1; }
-    if command -v git >/dev/null 2>&1; then
-      git -C "$SRC_DIR/vllm" apply "$HERE/vllm-ec.patch" || { echo "FATAL: git apply 失败 vllm-ec.patch" >&2; exit 1; }
-    else
-      patch -p1 -d "$SRC_DIR/vllm" < "$HERE/vllm-ec.patch" || { echo "FATAL: patch 失败 vllm-ec.patch" >&2; exit 1; }
-    fi
-    echo "[start]   applied vllm-ec.patch"
+    echo "[start]   注意：EC_PATCH=1 已无效（vllm-ec 退休），encoder cache 走原生 --encoder-cache-size"
   fi
   if [ "$VLLM_TTFT_CPU_OPT_PATCH" = "1" ]; then
     [ -f "$HERE/vllm-ttft-cpu-opt.patch" ] || { echo "FATAL: 缺补丁 $HERE/vllm-ttft-cpu-opt.patch" >&2; exit 1; }
@@ -499,7 +503,7 @@ if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ]; then
   elif [ "${DRY_RUN_SKIP_TREE:-0}" != "1" ]; then
     want_opp_fp=$({
       printf 'image=%s\n' "$(image_identity)"
-      (cd "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla" && find . -type f | sort | xargs sha256sum)
+      (cd "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla_vllm" && find . -type f | sort | xargs sha256sum)
     } | sha256sum | cut -d' ' -f1)
     if [ ! -f "$CUSTOM_OPP_DIR/.opp-fingerprint" ]        || [ "$(cat "$CUSTOM_OPP_DIR/.opp-fingerprint" 2>/dev/null || true)" != "$want_opp_fp" ]        || [ ! -d "$CUSTOM_OPP_DIR/vendors/custom_transformer/op_impl" ]; then
       if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -518,12 +522,12 @@ if [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ]; then
             if [ -n "${ASCEND_HOME_PATH:-}" ] && [ -f "${ASCEND_HOME_PATH}/bin/setenv.bash" ]; then
               source "${ASCEND_HOME_PATH}/bin/setenv.bash" || true
             fi
-            export PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.3.0}/aarch64-linux/bin:$PATH"
+            export PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/cann}/aarch64-linux/bin:$PATH"
             rm -rf /tmp/smla_build
             mkdir -p /tmp/smla_build
             cp -a /src_csrc /tmp/smla_build/csrc
             cd /tmp/smla_build/csrc
-            ./build.sh --pkg --soc=ascend910b --ops=sparse_flash_mla --vendor_name=custom
+            ./build.sh --pkg --soc=ascend910b --ops=sparse_flash_mla_vllm --vendor_name=custom
             rm -rf /out/vendors
             ./build_out/cann-ops-transformer-custom_linux-aarch64.run --install-path=/out
             chmod -R a+rX /out
@@ -599,9 +603,11 @@ MTLOAD_JSON='{"enable_multithread_load":true,"num_threads":128}'
 JEMALLOC_EFF="$(base_jemalloc "$IMAGE")"
 [ -z "$JEMALLOC_EFF" ] || echo "[start] ld_preload=$JEMALLOC_EFF"
 
+# encoder cache 走 v0.35 原生 CLI（--encoder-cache-size，ge=1）；0 = 不传（用上游默认派生）。
 FEATURE_ENVS=()
-if [ "$EC_PATCH" = "1" ]; then
-  FEATURE_ENVS+=(-e VLLM_ENCODER_CACHE_TOKENS="$ENCODER_CACHE_TOKENS" -e VLLM_ENCODER_COMPUTE_TOKENS="$ENCODER_COMPUTE_TOKENS")
+ENCODER_ARGS=()
+if [ "$ENCODER_CACHE_TOKENS" != "0" ]; then
+  ENCODER_ARGS=(--encoder-cache-size "$ENCODER_CACHE_TOKENS")
 fi
 MM_ARGS=()
 if [ "$MM_ENCODER_PARALLEL" = "1" ]; then
@@ -677,6 +683,7 @@ RUN_ARGS=(
   --speculative-config "$SPEC_JSON"
   --enable-prompt-tokens-details
   "${MM_ARGS[@]}"
+  "${ENCODER_ARGS[@]}"
   "${KV_ARGS[@]}"
   "${EXTRA_KV_ARGS[@]}"
   "$@"     # 透传额外 vllm serve 参数，例如 KV offload：

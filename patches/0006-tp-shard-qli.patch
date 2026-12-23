@@ -1,25 +1,25 @@
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index e388c77..6797cae 100644
+index 3d1a8e50d..2644b957c 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
-@@ -8,6 +8,7 @@ before running the compressor, indexer and sparse-attention operators without
- moving cache or scheduler knowledge back into the model.
- """
+@@ -13,12 +13,15 @@ from contextlib import contextmanager
+ from dataclasses import dataclass, field, replace
+ from typing import Any
  
 +import os
- from contextlib import contextmanager
- from dataclasses import dataclass
- from typing import Any
-@@ -17,6 +18,7 @@ import torch.nn.functional as F
++
+ import numpy as np
+ import torch
+ import torch.nn.functional as F
  from torch import nn
  from vllm.compilation.breakable_cudagraph import eager_break_during_capture
- from vllm.config import VllmConfig
+ from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 +from vllm.distributed import get_tp_group
  from vllm.forward_context import get_forward_context
  from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
  from vllm.utils.torch_utils import direct_register_custom_op
-@@ -132,6 +134,24 @@ direct_register_custom_op(
- )
+@@ -193,6 +196,24 @@ def build_replay_swa_visible_lens(
+     return (positions - start_positions + 1).to(torch.int32).unsqueeze(1)
  
  
 +_V41_TP_SHARD_QLI = (
@@ -40,10 +40,10 @@ index e388c77..6797cae 100644
 +    return torch.cat([tensor[r_start:total], tensor[0 : r_end - total]], dim=0)
 +
 +
- def _config_value(config: Any, name: str, default: Any = None) -> Any:
-     """Read one field from either an HF config object or a raw config dict."""
-     if isinstance(config, dict):
-@@ -239,6 +259,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
+ @dataclass
+ class AscendDSAV41Metadata(AttentionMetadata):
+     """Scheduler and cache-plane contract for one V4.1 cache resource.
+@@ -250,6 +271,7 @@ class AscendDSAV41Metadata(AttentionMetadata):
      smla_metadata: torch.Tensor | None = None
      a5_smla_plans: dict[int, torch.Tensor] | None = None
      qli_metadata: torch.Tensor | None = None
@@ -51,7 +51,7 @@ index e388c77..6797cae 100644
      cmp_residual: torch.Tensor | None = None
      c2_ring_metadata: torch.Tensor | None = None
      c2_complete_mask: torch.Tensor | None = None
-@@ -1931,19 +1952,44 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
+@@ -2214,19 +2236,44 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                      )
                      self._qli_metadata.copy_(value)
              else:
@@ -102,10 +102,10 @@ index e388c77..6797cae 100644
                          layout_q="TND",
                          layout_k="PA_BBND",
 diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
-index a574d37..31f64a9 100644
+index ad3f8a9e6..7fe93dbdf 100644
 --- a/vllm_ascend/models/deepseek_v41/indexer.py
 +++ b/vllm_ascend/models/deepseek_v41/indexer.py
-@@ -10,6 +10,7 @@ from typing import cast
+@@ -11,6 +11,7 @@ from typing import cast
  import torch
  import torch_npu
  from torch import nn
@@ -113,10 +113,12 @@ index a574d37..31f64a9 100644
  from vllm.model_executor.layers.layernorm import RMSNorm
  from vllm.model_executor.layers.linear import ReplicatedLinear
  
-@@ -54,6 +55,18 @@ _QLI_NO_CANDIDATE = os.environ.get("VLLM_ASCEND_V41_QLI_NO_CANDIDATE", "0") == "
+@@ -54,6 +55,18 @@ from vllm_ascend.worker.device_metadata import (
+ _QLI_NO_CANDIDATE = os.environ.get("VLLM_ASCEND_V41_QLI_NO_CANDIDATE", "0") == "1"
+ 
  _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
- 
- 
++
++
 +def _slice_tp_shard(
 +    tensor: torch.Tensor | None, r_start: int, r_end: int, total: int, shard_size: int
 +) -> torch.Tensor | None:
@@ -127,12 +129,10 @@ index a574d37..31f64a9 100644
 +    if r_start >= total:
 +        return tensor[0:shard_size]
 +    return torch.cat([tensor[r_start:total], tensor[0 : r_end - total]], dim=0)
-+
-+
- class DeepseekV41Indexer(nn.Module):
-     """Small side attention that selects compressed KV positions.
- 
-@@ -334,6 +347,76 @@ class DeepseekV41Indexer(nn.Module):
+ _logger = logging.getLogger(__name__)
+ _audited = set()
+ _observed = set()
+@@ -348,6 +361,86 @@ class DeepseekV41Indexer(nn.Module):
          weights = weights.to(torch.float16)
          key, key_scale = source_cache
          key_scale = key_scale.squeeze(-1)  # Preserve the Hybrid cache page stride.
@@ -164,7 +164,7 @@ index a574d37..31f64a9 100644
 +            pos_local = _slice_tp_shard(positions, t_start, t_end, num_tokens, shard_tokens)
 +            cu_seqlens_q = source_metadata.query_start_loc[: shard_reqs + 1]
 +            seqused_k = _slice_tp_shard(source_metadata.cache_seq_lens, r_start, r_end, num_reqs, shard_reqs)
-+            residual = _slice_tp_shard(source_metadata.cmp_residual, r_start, r_end, num_reqs, shard_reqs)
++            residual_shard = _slice_tp_shard(source_metadata.cmp_residual, r_start, r_end, num_reqs, shard_reqs)
 +            bt_local = _slice_tp_shard(source_metadata.block_table, r_start, r_end, num_reqs, shard_reqs)
 +            op_metadata = source_metadata.qli_metadata
 +            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
@@ -185,22 +185,32 @@ index a574d37..31f64a9 100644
 +                candidate_block_size=candidate_block_size,
 +                cu_seqlens_q=cu_seqlens_q,
 +                seqused_k=seqused_k,
-+                cmp_residual_k=residual,
++                cmp_residual_k=residual_shard,
 +                max_seqlen_q=source_metadata.max_query_len,
 +                layout_q="TND",
 +                layout_k="PA_BBND",
 +                mask_mode=3,
 +                cmp_ratio=self.compress_ratio,
 +            )
++            # v0.35 adaptation: also fill topk_lengths (old patch left it stale)
++            # via a local lengths buffer that is gathered back with the indices.
++            lengths_local = (
++                torch.empty((shard_tokens, *topk_lengths.shape[1:]), dtype=topk_lengths.dtype, device=topk_lengths.device)
++                if topk_lengths is not None
++                else None
++            )
 +            prepared_local = prepare_indexer_indices(
 +                selected_local.squeeze(1),
 +                pos_local,
 +                self.compress_ratio,
 +                indices_output=None,
-+                lengths_output=None,
++                lengths_output=lengths_local,
 +            )
 +            gathered = tensor_model_parallel_all_gather(prepared_local.contiguous(), dim=0)
 +            selected = gathered[:num_tokens]
++            if topk_lengths is not None:
++                gathered_lengths = tensor_model_parallel_all_gather(lengths_local.contiguous(), dim=0)
++                topk_lengths.copy_(gathered_lengths[:num_tokens])
 +            if indices_output is not None:
 +                indices_output.copy_(selected)
 +                return indices_output, candidates

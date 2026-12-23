@@ -1,8 +1,8 @@
 diff --git a/vllm_ascend/attention/dsa_v1.py b/vllm_ascend/attention/dsa_v1.py
-index 3e97d94f6..bc0b9e51c 100644
+index e901a86ec..ff9445a3b 100644
 --- a/vllm_ascend/attention/dsa_v1.py
 +++ b/vllm_ascend/attention/dsa_v1.py
-@@ -584,6 +584,7 @@ def build_dspark_swa_indices(
+@@ -582,6 +582,7 @@ def build_dspark_swa_indices(
      num_decode_tokens: int | None = None,
      index_width: int | None = None,
      indices_output: torch.Tensor | None = None,
@@ -10,7 +10,7 @@ index 3e97d94f6..bc0b9e51c 100644
      buffer: torch.Tensor | None = None,
      *,
      use_logical_indices: bool = False,
-@@ -619,7 +620,7 @@ def build_dspark_swa_indices(
+@@ -617,7 +618,7 @@ def build_dspark_swa_indices(
          and build_dspark_swa_indices_triton is not None
          and query_start_loc.device.type == "npu"
          and num_decode_tokens is not None
@@ -19,7 +19,7 @@ index 3e97d94f6..bc0b9e51c 100644
          and buffer is None
      ):
          return build_dspark_swa_indices_triton(
-@@ -628,6 +629,8 @@ def build_dspark_swa_indices(
+@@ -626,6 +627,8 @@ def build_dspark_swa_indices(
              num_decode_tokens,
              index_width,
              window_size,
@@ -29,10 +29,10 @@ index 3e97d94f6..bc0b9e51c 100644
  
      query_lens = query_start_loc[1:] - query_start_loc[:-1]
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index 69d5f9df8..30f475400 100644
+index 88bf4f9a7..7b7ef87c5 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
-@@ -1238,7 +1238,6 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+@@ -1427,7 +1427,6 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
          self._request_counts_metadata = counts
          separate_smla = (
              kwargs.get("v41_smla_override", False)
@@ -40,8 +40,8 @@ index 69d5f9df8..30f475400 100644
              or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache)
              or kwargs.get("replay_start") is not None
              or kwargs.get("ori_sparse_indices") is not None
-@@ -1279,6 +1278,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
-             req.slot_mapping = self._slot_mapping[: req.num_input_tokens]
+@@ -1470,6 +1469,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+             # State writes use ring ownership metadata; this buffer stays PAD.
              req.flat_slot_mapping = None
          else:
 +            if not compressed:
@@ -55,7 +55,7 @@ index 69d5f9df8..30f475400 100644
              shared = self.common_v41_metadata
              skip_ring_update = bool(kwargs.get("skip_ring_state_update", False))
              # Scope ``shared`` to one framework KV cache group in the model
-@@ -1472,33 +1479,59 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+@@ -1686,33 +1693,62 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                  ).view(req.num_reqs, blocks_per_req)
          noncausal = not bool(getattr(common, "causal", True))
          if noncausal and req.ori_sparse_indices is None:
@@ -94,6 +94,9 @@ index 69d5f9df8..30f475400 100644
 +            if cached_dspark is not None:
 +                req.ori_sparse_indices, req.ori_topk_length = cached_dspark
 +            else:
++                # Full draft graphs retain these addresses from capture. Rebuild
++                # the values in persistent buffers rather than returning temporary
++                # tensors whose capture-time contents never advance with decoding.
 +                if self._dspark_swa_indices is None:
 +                    tmp_indices, tmp_lengths = build_dspark_swa_indices(
 +                        common.block_table_tensor[: req.num_reqs],
@@ -138,16 +141,18 @@ index 69d5f9df8..30f475400 100644
          replay_start = getattr(common, "replay_start", None)
          replay_visible_lens = None
          if replay_start is not None and req.cache_kind == "swa":
-@@ -1600,6 +1633,7 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
-             else:
-                 full_source_cos = full_source_sin = None
-             skip_ring_update = bool(kwargs.get("skip_ring_state_update", False))
-+            batch_c2_key = f"c2:batch_shared:s{int(skip_ring_update)}"
+@@ -1829,6 +1865,9 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
+                 )
+                 source_cos = source_sin = None
  
++            skip_ring_update = bool(kwargs.get("skip_ring_state_update", False))
++            batch_c2_key = f"c2:batch_shared:s{int(skip_ring_update)}"
++
              def build_c2_metadata() -> None:
                  if self._uses_a5_packed_cache and full_source_cos is not None and full_source_sin is not None:
-@@ -1622,6 +1656,17 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
-                         sin_output=self._c2_source_sin[: req.num_input_tokens],
+                     build_c2_ring_metadata(
+@@ -1849,6 +1888,17 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
+                         sin_output=source_sin,
                      )
                      return
 +                batch_shared = self.common_v41_batch_metadata.get(batch_c2_key)
@@ -164,52 +169,71 @@ index 69d5f9df8..30f475400 100644
                  starts = common.query_start_loc[: req.num_reqs].int()
                  ends = common.query_start_loc[1 : req.num_reqs + 1].int()
                  query_lens = ends - starts
-@@ -1675,6 +1720,13 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
+@@ -1898,20 +1948,55 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                          gather_idx,
-                         out=self._c2_source_sin[: req.num_input_tokens],
+                         out=source_sin,
                      )
 +                self.common_v41_batch_metadata[batch_c2_key] = (
-+                    self._c2_ring_metadata,
-+                    self._c2_complete_mask,
-+                    self._c2_source_positions,
-+                    self._c2_source_cos,
-+                    self._c2_source_sin,
++                    ring_buffer,
++                    complete_mask,
++                    source_positions,
++                    source_cos,
++                    source_sin,
 +                )
  
-             task_key = f"c2:compressor:s{int(skip_ring_update)}"
-             bundle_key = f"c2:compressor:bundle:s{int(skip_ring_update)}"
-@@ -1686,13 +1738,23 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
+-            self._publish_task(
++            task_key = f"c2:compressor:s{int(skip_ring_update)}"
++            bundle_key = f"c2:compressor:bundle:s{int(skip_ring_update)}"
++            complete_mask_pub = self._publish_task(
+                 self.common_v41_metadata,
+-                "c2:compressor",
++                task_key,
+                 self._c2_complete_mask,
+                 DeviceMetadataStage.COMPRESSOR,
                  build_c2_metadata,
              )
-             if bundle_key not in self.common_v41_metadata:
--                self.common_v41_metadata[bundle_key] = (
--                    self._c2_complete_mask,
--                    self._c2_ring_metadata,
--                    self._c2_source_positions,
--                    self._c2_source_cos,
--                    self._c2_source_sin,
--                )
+-            req.c2_complete_mask = complete_mask
+-            req.c2_ring_metadata = ring_meta
+-            req.c2_source_positions = source_positions
+-            req.c2_source_cos = source_cos
+-            req.c2_source_sin = source_sin
+-            req.c2_metadata_group_id = None if self._device_metadata_in_graph else id(self._c2_complete_mask)
++            if bundle_key not in self.common_v41_metadata:
 +                batch_shared = self.common_v41_batch_metadata.get(batch_c2_key)
-+                if batch_shared is not None and batch_shared[0] is not self._c2_ring_metadata:
++                if batch_shared is not None and batch_shared[0] is not ring_buffer:
 +                    self.common_v41_metadata[bundle_key] = (
 +                        batch_shared[1],
-+                        self._c2_ring_metadata,
++                        ring_buffer,
 +                        batch_shared[2],
 +                        batch_shared[3],
 +                        batch_shared[4],
 +                    )
 +                else:
 +                    self.common_v41_metadata[bundle_key] = (
-+                        self._c2_complete_mask,
-+                        self._c2_ring_metadata,
-+                        self._c2_source_positions,
-+                        self._c2_source_cos,
-+                        self._c2_source_sin,
++                        complete_mask,
++                        ring_buffer,
++                        source_positions,
++                        source_cos,
++                        source_sin,
 +                    )
-             (
-                 pub_complete_mask,
-                 pub_ring_metadata,
-@@ -1902,9 +1964,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
++            (
++                pub_complete_mask,
++                pub_ring_buffer,
++                pub_source_positions,
++                pub_source_cos,
++                pub_source_sin,
++            ) = self.common_v41_metadata[bundle_key]
++            req.c2_complete_mask = pub_complete_mask
++            req.c2_ring_metadata = pub_ring_buffer[: 5 * req.num_reqs].view(5, req.num_reqs)
++            req.c2_source_positions = pub_source_positions
++            if self._supports_device_ops:
++                req.c2_source_cos = pub_source_cos
++                req.c2_source_sin = pub_source_sin
++            req.c2_metadata_group_id = None if self._device_metadata_in_graph else id(complete_mask_pub)
+ 
+ 
+ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
+@@ -2107,9 +2192,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                  )
                  self._smla_metadata.copy_(value)
  
@@ -222,13 +246,15 @@ index 69d5f9df8..30f475400 100644
                  DeviceMetadataStage.ATTENTION,
                  build_smla_metadata,
 diff --git a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py b/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
-index dbf7ea484..e0cb796ed 100644
+index 1fe579036..383205f8d 100644
 --- a/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
 +++ b/vllm_ascend/ops/triton/packed_cache_slot_mapping.py
-@@ -133,3 +133,118 @@ def build_packed_cache_slot_mapping(
-             SLOTS_ARE_INT32=slots.dtype == torch.int32,
+@@ -320,3 +320,120 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
+             PAGE_LOG2=_page_log2(first.page_size),
          )
-     return coordinates_output, flat_output
+     entries.clear()
++
++
 +@triton.jit(
 +    do_not_specialize=[
 +        "num_tokens",
@@ -385,23 +411,22 @@ index f4531c8f4..36ef7428b 100644
      if num_tokens == 0:
          return indices, lengths
 diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
-index bac7900b7..31b129a07 100644
+index 9dae3df22..40632d61a 100644
 --- a/vllm_ascend/worker/v2/attn_utils.py
 +++ b/vllm_ascend/worker/v2/attn_utils.py
-@@ -70,7 +70,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
+@@ -71,7 +71,10 @@ from vllm_ascend.attention.attention_int8_gqa import (
  from vllm_ascend.attention.attention_v1 import AscendAttentionState
  from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
  from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
--from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
+-from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 +from vllm_ascend.attention.dsa_v41 import (
 +    AscendDSAV41MetadataBuilder,
 +    AscendDSAV41SWAMetadataBuilder,
-+    DeepseekV41CacheBackend,
 +)
  from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
  from vllm_ascend.attention.utils import (
      AscendCommonAttentionMetadata,
-@@ -471,6 +475,74 @@ def build_attn_metadata(
+@@ -488,6 +491,74 @@ def build_attn_metadata(
                  dsa_builder.tq_group_block_sizes = block_sizes
              plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
              formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
@@ -419,7 +444,7 @@ index bac7900b7..31b129a07 100644
 +            builders = [ag.get_metadata_builder(0) for ag in groups]
 +            if not all(
 +                isinstance(b, AscendDSAV41SWAMetadataBuilder)
-+                and b._triton_slot_mapping
++                and getattr(b, "_triton_slot_mapping", False)
 +                and num_input_tokens <= b._max_tokens
 +                for b in builders
 +            ):
@@ -476,8 +501,8 @@ index bac7900b7..31b129a07 100644
      for i, kv_cache_spec in enumerate(kv_cache_groups):
          # Resident/hot storage groups have no Attention metadata consumer.
          if not attn_groups[i]:
-@@ -597,6 +669,7 @@ def build_attn_metadata(
-                     common_v41_batch_metadata=common_v41_batch_metadata,
+@@ -619,6 +690,7 @@ def build_attn_metadata(
+                     packed_slot_groups=packed_slot_groups,
                      v41_prefill_override=v41_prefill_override,
                      v41_smla_override=smla_override,
 +                    v41_kv_group_idx=i,

@@ -1,27 +1,19 @@
-From: vllm-ascend-deepseek-v41-a2 <local@patch>
-Subject: [PATCH] perf(deepseek-v41): lossless super-slot KV cache packing (-31.7% page bytes)
-
-Eliminate alignment padding in DeepSeek-V4.1's shared KV backing pool on A2 by packing
-undersized C2 MLA source slots (73,856 B each) together up to the alias page ceiling (147,712 B)
-and restricting SWA/ring-state aliases to full-sized slots while transposing state/draft groups
-to prevent intra-group physical byte collisions. Update Triton compressor ring-state kernels to
-honor non-contiguous state_cache.stride(0). Controlled by VLLM_ASCEND_V41_COMPACT_KV_SLOTS (default 1).
-
----
 diff --git a/vllm_ascend/models/deepseek_v41/cache_config.py b/vllm_ascend/models/deepseek_v41/cache_config.py
-index d7ccbbfea..75c8b252c 100644
+index 8bc880cca..eac5c28a8 100644
 --- a/vllm_ascend/models/deepseek_v41/cache_config.py
 +++ b/vllm_ascend/models/deepseek_v41/cache_config.py
-@@ -2,6 +2,8 @@
+@@ -2,8 +2,10 @@
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  """Framework-side V4.1 cache placements within a shared allocation."""
  
 +import os
-+from typing import Any
  from dataclasses import replace
  from itertools import chain, zip_longest
++from typing import Any
  
-@@ -42,6 +44,11 @@ def uses_a5_packed_cache() -> bool:
+ import torch
+ from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+@@ -48,6 +50,11 @@ def uses_a5_packed_cache() -> bool:
      return get_current_hardware_profile().supports(HardwareCapability.DSV41_PACKED_CACHE)
  
  
@@ -30,10 +22,10 @@ index d7ccbbfea..75c8b252c 100644
 +    return os.environ.get("VLLM_ASCEND_V41_COMPACT_KV_SLOTS", "1") != "0"
 +
 +
- def make_swa_cache_spec(*, block_size, window_size, head_size, dtype, cache_dtype, bounded_replay=False):
-     if uses_a5_packed_cache():
-         if head_size != MLA_HEAD_DIM:
-@@ -161,26 +168,61 @@ def get_layer_tuples(specs):
+ def validate_topology(parallel: ParallelConfig) -> None:
+     if parallel.pipeline_parallel_size != 1:
+         raise ValueError("V4.1 producer DCP requires PP=1.")
+@@ -194,26 +201,61 @@ def get_layer_tuples(specs):
          names = target_swa + draft_swa
          return [specs[name].unpadded_page_size_bytes for name in names], [(name,) for name in names]
  
@@ -112,7 +104,7 @@ index d7ccbbfea..75c8b252c 100644
          page_sizes.append(capacity)
      return page_sizes, layer_tuples
  
-@@ -192,31 +234,31 @@ def group_cache_specs(specs):
+@@ -225,27 +267,31 @@ def _group_layer_specs(specs):
      page_sizes, layer_tuples = get_layer_tuples(specs)
      padded = {}
      for page_size, layer_tuple in zip(page_sizes, layer_tuples):
@@ -142,36 +134,33 @@ index d7ccbbfea..75c8b252c 100644
      mla_names = [name for name, spec in padded.items() if isinstance(spec, AscendMLAAttentionSpec)]
 -    state_names = [name for name, spec in padded.items() if isinstance(spec, CircularBufferSpec)]
 -    # A decoder-only PP stage has no compression state buffers.
--    groups = [
--        UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in names})
--        for names in (mla_names, state_names)
--        if names
-+    groups = [UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in mla_names})] if mla_names else []
+-    groups = [{name: padded[name] for name in names} for names in (mla_names, state_names) if names]
++    groups = [{name: padded[name] for name in mla_names}] if mla_names else []
 +
 +    # Transpose alias columns per family so members sharing a physical slot never
 +    # enter the same scheduler KV group.
 +    state_columns = [
 +        [name for name in layer_tuple if isinstance(padded[name], CircularBufferSpec)]
 +        for layer_tuple in layer_tuples
-     ]
++    ]
 +    for names in zip_longest(*state_columns):
 +        group_names = [name for name in names if name is not None]
 +        if group_names:
-+            groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in group_names}))
++            groups.append({name: padded[name] for name in group_names})
  
 -    # Transpose the physical tuples. Each scheduler SWA group takes one layer
 -    # from every tuple, so its members use distinct slots at the same block ID.
      swa_columns = [
          [
              name
-@@ -227,16 +269,22 @@ def group_cache_specs(specs):
+@@ -256,16 +302,22 @@ def _group_layer_specs(specs):
      ]
      # Stage-local SWA counts need not be divisible by the number of KV sources.
      for names in zip_longest(*swa_columns):
--        groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in names if name is not None}))
+-        groups.append({name: padded[name] for name in names if name is not None})
 +        group_names = [name for name in names if name is not None]
 +        if group_names:
-+            groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in group_names}))
++            groups.append({name: padded[name] for name in group_names})
  
 -    draft_names = [
 -        name
@@ -186,29 +175,16 @@ index d7ccbbfea..75c8b252c 100644
 -        if isinstance(padded[name], AscendSlidingWindowMLASpec) and ".mtp." in f".{name}"
      ]
 -    if draft_names:
--        groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in draft_names}))
+-        groups.append({name: padded[name] for name in draft_names})
 +    for names in zip_longest(*draft_columns):
 +        group_names = [name for name in names if name is not None]
 +        if group_names:
-+            groups.append(UniformTypeKVCacheSpecs.from_specs({name: padded[name] for name in group_names}))
++            groups.append({name: padded[name] for name in group_names})
      return groups
  
  
-@@ -273,10 +321,10 @@ def _get_worker_layer_tuples(groups):
-     )
-     slots = [tuple(chain.from_iterable(parts)) for parts in zip_longest(*columns, fillvalue=())]
-     page_sizes = [
--        max(
-+        max([
-             sum(specs[name].page_size_bytes for name in names if isinstance(specs[name], AscendMLAAttentionSpec)),
-             *(specs[name].page_size_bytes for name in names),
--        )
-+        ])
-         for names in slots
-     ]
-     return page_sizes, slots
 diff --git a/vllm_ascend/ops/triton/compressor/compressor_triton.py b/vllm_ascend/ops/triton/compressor/compressor_triton.py
-index 8c89f231e..11c790c63 100644
+index 9c816e9ca..afa4b60f4 100644
 --- a/vllm_ascend/ops/triton/compressor/compressor_triton.py
 +++ b/vllm_ascend/ops/triton/compressor/compressor_triton.py
 @@ -85,6 +85,31 @@ def _proj_kernel(
@@ -251,7 +227,7 @@ index 8c89f231e..11c790c63 100644
      prev_rows_ptr,
      prev_row_idx,
      offs_h,
-@@ -116,7 +142,7 @@ def _pooled_blocked(
+@@ -118,7 +144,7 @@ def _pooled_blocked(
      # Keep masked history lanes inside the projection allocation. Ascend may
      # form a DMA address for a masked lane before applying the load mask.
      # The original masks and ring selection still supply all history values.
@@ -260,7 +236,7 @@ index 8c89f231e..11c790c63 100644
      history_slot_stride = 2 * HEAD_DIM
      if HAS_PREV_ROWS:
          if prev_row_idx >= 0:
-@@ -214,7 +240,7 @@ def _pooled_blocked(
+@@ -216,7 +242,7 @@ def _pooled_blocked(
      return pooled
  
  
@@ -269,7 +245,7 @@ index 8c89f231e..11c790c63 100644
  def _pool_kernel(
      out_ptr,
      kv_ptr,
-@@ -229,6 +255,7 @@ def _pool_kernel(
+@@ -231,6 +257,7 @@ def _pool_kernel(
      group_slots_per_batch,  # Group slots per batch: ceil(max_used_len / RATIO)
      num_batch,
      num_cache_blocks,
@@ -277,7 +253,7 @@ index 8c89f231e..11c790c63 100644
      CACHE_SIZE: tl.constexpr,
      HEAD_DIM: tl.constexpr,
      RATIO: tl.constexpr,
-@@ -277,6 +304,7 @@ def _pool_kernel(
+@@ -281,6 +308,7 @@ def _pool_kernel(
                      kv_ptr,
                      score_ptr,
                      cache_ptr,
@@ -285,7 +261,7 @@ index 8c89f231e..11c790c63 100644
                      prev_rows_ptr,
                      prev_row_idx,
                      offs_h,
-@@ -326,6 +354,7 @@ def _pool_kernel(
+@@ -338,6 +366,7 @@ def _pool_kernel(
                          kv_ptr,
                          score_ptr,
                          cache_ptr,
@@ -293,7 +269,7 @@ index 8c89f231e..11c790c63 100644
                          prev_rows_ptr,
                          -1,
                          offs_h,
-@@ -355,7 +384,7 @@ def _pool_kernel(
+@@ -369,7 +398,7 @@ def _pool_kernel(
  # ============================================================================
  
  
@@ -302,7 +278,7 @@ index 8c89f231e..11c790c63 100644
  def _cache_update_kernel(
      kv_ptr,
      score_ptr,
-@@ -366,6 +395,7 @@ def _cache_update_kernel(
+@@ -380,6 +409,7 @@ def _cache_update_kernel(
      write_slots_per_batch,  # Write slots per batch: min(max_used_len, CACHE_SIZE)
      num_batch,
      num_cache_blocks,
@@ -310,10 +286,10 @@ index 8c89f231e..11c790c63 100644
      CACHE_SIZE: tl.constexpr,
      HEAD_DIM: tl.constexpr,
      PROTECT_NULL: tl.constexpr = False,
-@@ -390,8 +420,9 @@ def _cache_update_kernel(
+@@ -406,8 +436,9 @@ def _cache_update_kernel(
              cache_row = tl.load(block_table_ptr + batch).to(tl.int64)
-             kv_vals = tl.load(kv_ptr + proj_row * HEAD_DIM + offs_h)
-             score_vals = tl.load(score_ptr + proj_row * HEAD_DIM + offs_h)
+             kv_vals = tl.load(kv_ptr + proj_row * (KV_STRIDE or HEAD_DIM) + offs_h)
+             score_vals = tl.load(score_ptr + proj_row * (SCORE_STRIDE or HEAD_DIM) + offs_h)
 -            tl.store(cache_ptr + (cache_row * CACHE_SIZE + slot) * 2 * HEAD_DIM + offs_h, kv_vals)
 -            tl.store(cache_ptr + (cache_row * CACHE_SIZE + slot) * 2 * HEAD_DIM + HEAD_DIM + offs_h, score_vals)
 +            base = cache_ptr + cache_row * cache_block_stride + slot * 2 * HEAD_DIM
@@ -322,7 +298,7 @@ index 8c89f231e..11c790c63 100644
  
  
  # ============================================================================
-@@ -489,6 +520,7 @@ def compressor(
+@@ -505,6 +536,7 @@ def compressor(
      assert hidden_dim == 5120 and head_dim == 512, f"规格约束 hidden=5120/D=512, got {hidden_dim}/{head_dim}"
      ratio = int(cmp_ratio)
      assert 2 <= ratio <= 128
@@ -330,7 +306,7 @@ index 8c89f231e..11c790c63 100644
      # Normalize layouts to obtain the batch count and per-segment lengths.
      cu_list = _ints(cu_seqlens)
      if cu_list is not None:
-@@ -574,6 +606,7 @@ def compressor(
+@@ -590,6 +622,7 @@ def compressor(
              group_slots_per_batch,
              num_batch,
              num_cache_blocks=0,
@@ -338,7 +314,7 @@ index 8c89f231e..11c790c63 100644
              CACHE_SIZE=cache_size,
              HEAD_DIM=head_dim,
              RATIO=ratio,
-@@ -596,6 +629,7 @@ def compressor(
+@@ -612,6 +645,7 @@ def compressor(
              write_slots_per_batch,
              num_batch,
              num_cache_blocks=0,
@@ -346,7 +322,7 @@ index 8c89f231e..11c790c63 100644
              CACHE_SIZE=cache_size,
              HEAD_DIM=head_dim,
          )
-@@ -685,7 +719,7 @@ def compressor_ref(
+@@ -701,7 +735,7 @@ def compressor_ref(
      return out_full
  
  
@@ -355,7 +331,7 @@ index 8c89f231e..11c790c63 100644
  def _write_pcp_ring_rows_kernel(
      kv_score_rows_ptr,
      ring_state_ptr,
-@@ -695,6 +729,7 @@ def _write_pcp_ring_rows_kernel(
+@@ -711,6 +745,7 @@ def _write_pcp_ring_rows_kernel(
      token_offsets_ptr,
      num_writes,
      num_requests,
@@ -363,7 +339,7 @@ index 8c89f231e..11c790c63 100644
      NUM_BLOCKS: tl.constexpr,
      ROW_WIDTH: tl.constexpr,
      RING_ROWS: tl.constexpr,
-@@ -711,13 +746,14 @@ def _write_pcp_ring_rows_kernel(
+@@ -727,13 +762,14 @@ def _write_pcp_ring_rows_kernel(
              token_offset = tl.load(token_offsets_ptr + write_idx)
              ring_slot = (start_pos + token_offset) % RING_ROWS
              kv_score_row = tl.load(kv_score_rows_ptr + source_row_idx * ROW_WIDTH + columns)
@@ -379,7 +355,7 @@ index 8c89f231e..11c790c63 100644
      if source_row_indices.numel():
          _write_pcp_ring_rows_kernel[(source_row_indices.numel(),)](
              gathered_kv_scores,
-@@ -728,6 +764,7 @@ def write_pcp_ring_rows(
+@@ -744,6 +780,7 @@ def write_pcp_ring_rows(
              token_offsets,
              num_writes=source_row_indices.numel(),
              num_requests=ring_metadata.shape[1],
@@ -387,7 +363,7 @@ index 8c89f231e..11c790c63 100644
              NUM_BLOCKS=ring_state.shape[0],
              ROW_WIDTH=ring_state.shape[-1],
              RING_ROWS=STATE_RING_ROWS,
-@@ -755,11 +792,12 @@ def compressor_from_projected(
+@@ -771,11 +808,12 @@ def compressor_from_projected(
          raise ValueError("Compressor width must be a positive power of two")
      if state_cache.ndim != 3 or state_cache.shape[1:] != (STATE_RING_ROWS, 2 * width):
          raise ValueError(f"Expected [blocks, {STATE_RING_ROWS}, 2*width] ring state")
@@ -401,30 +377,34 @@ index 8c89f231e..11c790c63 100644
      if (prev_rows is None) != (prev_row_indices is None):
          raise ValueError("Expected both gathered rows and predecessor indices, or neither")
      if prev_rows is not None:
-@@ -769,8 +807,8 @@ def compressor_from_projected(
+@@ -784,11 +822,11 @@ def compressor_from_projected(
+         if prev_row_indices.dtype != torch.int64 or prev_row_indices.shape != (metadata.shape[1],):
              raise ValueError("Expected one INT64 predecessor index per local chunk")
          tensors.extend((prev_rows, prev_row_indices))
-     if not all(t.is_contiguous() for t in tensors):
--        raise ValueError("Compressor requires contiguous projections, ring pages and controls")
+-    if not all(t.is_contiguous() for t in tensors[2:]) or any(
++    if not all(t.is_contiguous() for t in tensors) or any(
+         t.stride(-1) != 1 or t.stride(0) < width for t in (kv, scores)
+     ):
+-        raise ValueError("C2 projection rows must be dense and ring pages and controls must be contiguous")
 -    if not all(t.device == kv.device for t in tensors):
 +        raise ValueError("Compressor requires contiguous projections, outputs and controls")
 +    if state_cache.device != kv.device or not all(t.device == kv.device for t in tensors):
          raise ValueError("Compressor tensors must share one device")
      if num_cores <= 0 or not 0 <= max_query_len <= tokens:
          raise ValueError("Invalid compressor launch bounds")
-@@ -797,6 +835,7 @@ def compressor_from_projected(
+@@ -815,6 +853,7 @@ def compressor_from_projected(
          groups,
          batches,
          num_cache_blocks=state_cache.shape[0],
 +        cache_block_stride=cache_block_stride,
          CACHE_SIZE=STATE_RING_ROWS,
          HEAD_DIM=width,
-         RATIO=2,
-@@ -820,6 +859,7 @@ def compressor_from_projected(
+         KV_STRIDE=kv.stride(0),
+@@ -840,6 +879,7 @@ def compressor_from_projected(
          writes,
          batches,
          num_cache_blocks=state_cache.shape[0],
 +        cache_block_stride=cache_block_stride,
          CACHE_SIZE=STATE_RING_ROWS,
          HEAD_DIM=width,
-         PROTECT_NULL=True,
+         KV_STRIDE=kv.stride(0),
