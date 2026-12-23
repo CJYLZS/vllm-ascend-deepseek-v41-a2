@@ -6,26 +6,25 @@
 - **L2 `upstreamable`**：我方原创、准备或已提上游 PR 的通用优化；真相源在我方 `main` PR 分支。
 - **L3 `local-only`**：强绑定特定芯片（A2 910B3）或当前镜像的本地适配；换镜像时人工 rebase 审查。
 
-## 生效补丁（`vllm-ascend:v0.34.0rc1` 基座）
+## 生效补丁（`vllm-ascend:v0.35.0rc1` 基座）
 
 | Patch | 分类 | 关联 PR/Issue | 同步状态 | 备注 |
 | --- | --- | --- | --- | --- |
 | `patches/0001-envs-gates.patch` | `L3 local-only` | — | `n/a` | 本地环境变量开关门禁（上游 `L1#no-new-env-vars` 禁止直接合入） |
-| `patches/0002-dsa-v41.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27168` (OPEN) | `drift` (低优 guard 未回写) | `_sentinel()` 缓存等已提 `#27168`；其余 A2 专属逻辑待 `v0.35` 结合 `#24482/#25588/#25663` 重评 |
-| `patches/0004-model-opts.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27171` (OPEN) | `synced` (`ef0179a`) | `rope_dsv4.py` 1D `index_select` 已提 `#27171` 并回写；`v0.35` 注意 `#23560/#25584` |
-| `patches/0005-packed-cache-slot-mapping-scalar.patch` | `L2 upstreamable` | `vllm-ascend#27170` (OPEN) | `synced` (`ef0179a`) | `SLOTS_ARE_INT32` + `PAGE_LOG2` 位移优化；与 `0012` 叠改同一文件，升 `v0.35` 结合 `#25662` 重构 |
-| `patches/0006-tp-shard-qli.patch` | `L3 local-only` | — | `n/a` | A2 TP8 切分 QLI；升 `v0.35` 结合 `#26070` 重评 |
-| `patches/0007-breakable-piecewise-swa-replay.patch` | `L1/L3` (混合) | 上游 `#24914`/`#26129` | `retired-in-v0.35` (部分) | 升 `v0.35` 大幅精简或退休 |
-| `patches/0008-static-kernel-fast-reload.patch` | `L2 upstreamable` (暂缓) | 计划 PR #6/#7/#9 | `pending` | 静态内核快加载；升 `v0.35` 需适配 `#23886` MRV2 hook 重构 |
-| `patches/0009-dsa-v41-eager-single-stream-qkv.patch` | `L3 local-only` | — | `n/a` | A2 eager 单流 QKV |
-| `patches/0010-v41-compact-kv-slots.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27187` (OPEN) | `synced` (`ef0179a`) | `compressor_triton.py` 非连续 ring stride 已提 `#27187` 并回写；`cache_config.py` 待 `#23515` 落地后评估 |
-| `patches/0011-v41-long-kv-int8.patch` | `L2/L3` (混合) | `vllm-ascend#27194` (OPEN), `#23515` (OPEN) | `drift` (C2 guard 低优未回写) | C2 bundle key 修复已提 `#27194`；`nope448_int8` SMLA 核待对比社区 `#23515`（G64 INT8） |
-| `patches/0012-v41-batch-swa-dispatch.patch` | `L1/L2` (混合) | 上游 `#25662`/`#25588`, `#27170` | `synced` (`ef0179a`) | batched packed-cache 叠改在 `0005` 上；升 `v0.35` 随 `#25662`/`#25588` 大幅精简 |
-| `patches/1001-mm-encoder-data-parallel.patch` | `L3 local-only` | — | `n/a` | 多模态 encoder 数据并行开关 |
-| `vllm-1214.patch` | `L1 upstream-backport` | 上游 `vllm#68211/#68468/#74951/#66848` | `retired-in-v0.35` | 非原创 backport，升 `v0.35` 退休/精简 |
-| `vllm-ec.patch` | `L1 upstream-backport` | 上游 `vllm#65534` (已合) | `retired-in-v0.35` | 非原创 backport，升 `v0.35` 直接删除 |
-| `vllm-ttft-cpu-opt.patch` | `L1/L2` (混合) | `vllm#75774` (OPEN), `vllm#67153` (已合) | `synced` (`ef0179a`) | `renderers/base.py` 已提 `#75774` 并回写；`detokenizer.py` hunk 升 `v0.35` 随 `#67153` 删除 |
-| `vllm.patch` | `L3 local-only` | — | `n/a` | `VLLM_1214_PATCH=0` 回退兼容补丁 |
+| `patches/0002-dsa-v41.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27168` (OPEN) | `rebased-v0.35` | 已适配 `v0.35` `_packed_slot_replay_views`；`_sentinel()` 等已提 `#27168` |
+| `patches/0004-model-opts.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27171` (OPEN) | `rebased-v0.35` | `rope_dsv4.py` 1D `index_select` 已提 `#27171`；适配 `v0.35` `engram`/`indexer`/`model`/`token_dispatcher` |
+| `patches/0005-packed-cache-slot-mapping-scalar.patch` | `L2 upstreamable` | `vllm-ascend#27170` (OPEN) | `rebased-v0.35` | `SLOTS_ARE_INT32` + `PAGE_LOG2` 位移优化，适配上游 `#25662` 批量接口 |
+| `patches/0006-tp-shard-qli.patch` | `L3 local-only` | — | `rebased-v0.35` | A2 TP8 切分 QLI（修复 `lengths_local` 2D shape 兼容 `v0.35` `indexer.py`） |
+| `patches/0007-breakable-piecewise-swa-replay.patch` | `L3 local-only` | 上游 `#24914`/`#26129` | `slimmed-v0.35` | 精简保留 Breakable ACLGraph 与 SWA replay 协同及 Engram 缓冲同步 |
+| `patches/0008-static-kernel-fast-reload.patch` | `L2 upstreamable` (暂缓) | 计划 PR #6/#7/#9 | `rebased-v0.35` | 适配 `v0.35` `#23886` 原生 `static_kernel_compile_jobs` 与 `torch_npu` `_owned_install_pid`，保留 subreaper、算子级 SHA-256 缓存与预安装快照秒级快加载 |
+| `patches/0009-dsa-v41-eager-single-stream-qkv.patch` | `L3 local-only` | — | `rebased-v0.35` | A2 eager 单流 QKV |
+| `patches/0010-v41-compact-kv-slots.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27187` (OPEN) | `rebased-v0.35` | `compressor_triton.py` 非连续 ring stride 已提 `#27187`；BF16 回退模式（`INT8_LONG_KV=0`）下生效（`4.66M / 8.88x @ 524K`） |
+| `patches/0012-v41-batch-swa-dispatch.patch` | `L1/L2` (混合) | 上游 `#25662`/`#25588`, `#27170` | `rebased-v0.35` | 适配 `#25662`/`#25588` 与 `#23515` `batch_swa_slot_mapping` 协同 |
+| `patches/0013-v41-int8-long-kv-pr23515.patch` | `L1 upstream-backport` | `vllm-ascend#23515` (OPEN, `f3db55e018`) | `backported-v0.35` | 上游 G64 INT8 长 KV 量化（`--kv-cache-dtype int8_swa_bf16`，`544 B/row`）+ `sparse_flash_mla_int8_kv` AscendC OPP 与 `torch_binding`；待 `#23515` 合入后退休 |
+| `patches/0014-v41-int8-long-kv-mooncake.patch` | `L2 upstreamable` | 关联 `#23515` | `local-v0.35` | 放行 `AscendStoreConnector` 外部 KV 池与 `#23515` 共存，并在 `infer_group_cache_families` 追加 `_int8g64` 后缀隔离 BF16 池键 |
+| `patches/1001-mm-encoder-data-parallel.patch` | `L3 local-only` | — | `rebased-v0.35` | 多模态 encoder 数据并行开关 |
+| `vllm-ttft-cpu-opt.patch` | `L2 upstreamable` | `vllm#75774` (OPEN) | `slimmed-v0.35` | `detokenizer.py` hunk 随上游 `#67153` 退休；保留 `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
+| `vllm.patch` | `L3 local-only` | — | `rebased-v0.35` | `deepseek_v41_encoding.py` 控制 token 零宽空格逃逸与空 developer content 保护 |
 
 ## 已退休补丁
 
@@ -33,3 +32,6 @@
 | --- | --- |
 | `patches/0003-dsa-v1-o-proj-2d.patch` | 上游 `vllm-ascend#21782`（`8a26fe80a`）已内置单组 `wo_a` 2D matmul 派发 |
 | `patches/0101-kvpool-mrv2-resume.patch` | 上游 `vllm-ascend#19567`（`1b06b6cc6`）已内置等价修复 |
+| `patches/0011-v41-long-kv-int8.patch` | 在 `v0.35.0rc1` 分支中由上游方案 `0013`（`#23515` G64 INT8）+ `0014`（Mooncake 适配）替代，避免与上游长期分叉 |
+| `vllm-1214.patch` | 核心能力（`DeepseekV41Renderer` `tokenize=True`、sentinel 控制 token 隔离）已进入 `vllm v0.35.0` 原生代码，空 developer content 由 `vllm.patch` 覆盖 |
+| `vllm-ec.patch` | 上游 `vllm#65534` 已合入 `vllm v0.35.0` |

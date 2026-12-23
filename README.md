@@ -1,42 +1,32 @@
 # vllm-ascend-deepseek-v41-a2
 
 在 **8 × Ascend 910B3（A2）** 单机上服务 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（兼容 `1017` 权重），
-基于官方 **vllm-ascend v0.34.0rc1**（Model Runner V2，上游已移除 MRV1）。
+基于官方 **vllm-ascend v0.35.0rc1**（Model Runner V2，上游已移除 MRV1）。
 
-- **基座**：`vllm-ascend v0.34.0rc1`（`f76408ca5`）、`vllm v0.34.0`（`62d4bc3c7`）、CANN `9.3.0`、Python `3.12.13`、`memcache_hybrid 1.3.1`
-- **唯一配置源**：本目录的 `base.conf`（历史基座分支 `v0320` / `v0300` / `v2` / `v1` 各自保留）
+- **基座**：`vllm-ascend v0.35.0rc1`（`4ec488863`）、`vllm v0.35.0`（`4cc0dd4`）、CANN `9.3.0.P253`、Python `3.12.13`、`triton-ascend 3.6.0+dev20261215`、`memcache_hybrid 1.3.1`
+- **唯一配置源**：本目录的 `base.conf`（历史基座分支 `v0340` / `v0320` / `v0300` / `v2` / `v1` 各自保留）
 
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，15 个 decode 桶 `[1,2,3,4,5,6,8,10,12,14,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8` + `0010` Super-Slot 紧凑打包 + `0011` 长 KV `nope448_int8` 量化 + `0012` 批量 SWA 下发 + `vllm-ttft-cpu-opt.patch`（`DecodeStream` 32-token 窗口 / `validate_token_ids` C 级快路径 / `array('i')` 零拷贝 SHA-256 block hash），
-`max_model_len=1048576`、KV 外部池 `16 GB/rank`（128 GiB/机）。
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，20 个 decode 桶 `[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8` + `0013` 上游 `#23515` G64 INT8 长 KV（`--kv-cache-dtype int8_swa_bf16`）+ `0014` Mooncake 外部 KV 池适配 + `0012` 批量 SWA 协同 + `vllm-ttft-cpu-opt.patch`，
+`max_model_len=524288`、`NUM_GPU_BLOCKS_OVERRIDE=68000`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
-每步时延（`itl_ms`）取 3 次重复中位数；吞吐取同组最高值并附该次 `A_spec`（`A_spec` 随采样路径波动较大，性能判据以每步 `itl_ms` 为准）。
+**8K prompt → 1024 输出**（`SK=1` + `INT8_LONG_KV=1` + `KV_OFFLOAD=1`）：
 
-**8K prompt → 1024 输出**：
+| 并发 | 1 | 4 | 8 | 13 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| **每步 ITL (ms)** | **23.24** | **29.39** | **35.18** | **41.53** | **42.66** | **56.61** |
+| `SK=0` INT8 ITL (ms) | 26.06 | 32.43 | 37.67 | 44.30 | 44.45 | 58.90 |
+| 裸 `v0.35` (`SK=0`) ITL (ms) | 27.36 | 33.92 | 40.99 | — | 49.74 | 62.66 |
+| 单流吞吐 (tok/s/流) | 195.5 | 105.3 | 69.0 | 69.8 | 65.0 | 49.8 |
+| 聚合吞吐 (tok/s) | 195.5 | 421.0 | 551.7 | 907.2 | 1040.4 | 1593.1 |
+| A_spec | 4.69 | 4.18 | 3.37 | 3.68 | 3.80 | 3.74 |
+| TTFT (s) | **0.172** | **0.362** | **0.533** | **0.608** | **0.535** | **0.756** |
 
-| 并发 | 1 | 4 | 8 | 16 | 32 |
-|---|---|---|---|---|---|
-| **每步 ITL (ms)** | **23.21** | **29.46** | **35.36** | **42.41** | **55.63** |
-| BF16 基线 ITL (ms) | 23.15 | 29.44 | 34.28 | 41.50 | — |
-| 单流吞吐 (tok/s/流) | 204.6 | 152.7 | 91.6 | 72.9 | 54.5 |
-| 聚合吞吐 (tok/s) | 204.6 | 610.7 | 732.6 | 1167.1 | 1742.6 |
-| A_spec | 4.88 | 4.85 | 4.03 | 3.98 | 4.17 |
-| TTFT 中位数 (s) | **0.184** | **0.379** | **0.556** | **0.666** | **0.773** |
+**128K prompt → 256 输出**（`c=1`，prefix cache 预热）：`SK=1` **每步 ITL `24.07 ms`**、**TTFT `0.590 s`**（`A_spec=2.93`；`SK=0` 为 `26.38 ms / 0.579 s`）。
 
-**128K prompt → 1024 输出**（prefix cache 预热）：
-
-| 并发 | 1 | 4 | 8 | 16 | 32 |
-|---|---|---|---|---|---|
-| **每步 ITL (ms)** | **23.81** | **29.91** | **36.11** | **45.58** | **61.30** |
-| BF16 基线 ITL (ms) | 23.66 | 29.56 | 35.70 | 45.58 | — |
-| 单流吞吐 (tok/s/流) | 144.7 | 124.4 | 84.4 | 57.0 | 42.4 |
-| 聚合吞吐 (tok/s) | 144.7 | 497.5 | 675.1 | 911.6 | 1357.5 |
-| A_spec | 3.78 | 4.57 | 4.16 | 3.83 | 3.71 |
-| TTFT 中位数 (s) | **0.612** | **0.851** | **1.184** | **1.829** | **2.497** |
-
-- **HBM KV 容量**：**7,369,491 tokens**（并发 **7.03x @ 1M**，单卡 KV 显存 17.22 GiB，`GPU_UTIL=0.94`，`block_size=128`；相对未量化原生 BF16 基线 `4,018,894 tokens / 3.83x` 提升 **+83.4%**，相对 `0010` 无损紧凑打包 `5.44M` 再提升 **+35.4%**；设 `VLLM_ASCEND_V41_LONG_KV_QUANT=none` 可回退 `0010` 无损 BF16）
+- **HBM KV 容量与余量**：默认锁定 `NUM_GPU_BLOCKS_OVERRIDE=68000`（`6,423,708 tokens / 12.25x @ 524K`，`7,391,993 tokens / 7.05x @ 1M`；动态 profiling 约 `69,415` 块 / `6.56M tokens @ 524K`，较裸 `v0.35` BF16 `3.70M / 7.05x @ 524K` 提升 **+73.7%**），`8K(c=32) + 128K` 压测后 8 卡真实 HBM 占用 `63,685–63,726 / 65,536 MB`（剩余 **`1.77–1.81 GiB`**）；设 `INT8_LONG_KV=0` 可回退 `0010` 无损 BF16（`4.66M / 8.88x @ 524K`）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
 - **压测脚本**：[`bench/bench.py`](bench/bench.py)（纯标准库，基于 `/metrics` 引擎计数器统计真实 `itl_ms`、`A_spec` 与 `completion_tokens`，开启 `ignore_eos=True` 且每档并发先 32-token 预热 prefix cache 与图桶）：
 
@@ -67,7 +57,7 @@ python3 bench/bench.py --prompt-tokens 131072 --out-tokens 1024 --conc 1,4,8,16,
 | 硬件 | 单机 8 × 910B3（A2），每卡 HBM 65536 MB |
 | OS / 架构 | Linux `aarch64` |
 | 驱动 | 25.5.6 |
-| 镜像 | `quay.nju.edu.cn/ascend/vllm-ascend:v0.34.0rc1`（取值见 `base.conf`） |
+| 镜像 | `quay.nju.edu.cn/ascend/vllm-ascend:v0.35.0rc1`（取值见 `base.conf`） |
 | 权重 | `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（见 §1.1） |
 | 工具 | `docker`、`tar`，`git` 或 `patch` 之一 |
 
@@ -89,19 +79,19 @@ bash reassemble_engram_weights.sh
 
 ### 2.1 一键默认启动（开箱全量优化 + 重启自动命中缓存）
 
-默认参数已内置全套性能优化与持久化缓存（6 个 gate + `HCCL_OP_EXPANSION_MODE=AIV` + Breakable ACLGraph + `GPU_UTIL=0.94` + 1214/EC/mm-encoder + `STATIC_KERNEL=1` + `0008` 静态算子快照快加载 + Triton/Numba/vLLM/pycache 持久化挂载），无需额外开关：
+默认参数已内置全套性能优化与持久化缓存（6 个 gate + `HCCL_OP_EXPANSION_MODE=AIV` + Breakable ACLGraph 20 档 decode 桶 + `GPU_UTIL=0.94` + `#23515` G64 INT8 长 KV + mm-encoder + `STATIC_KERNEL=1` + `0008` 静态算子快照快加载 + Triton/Numba/vLLM/pycache 持久化挂载），无需额外开关：
 
 ```bash
-# 镜像默认取 base.conf 的 BASE_IMAGE（v0.34.0rc1）
+# 镜像默认取 base.conf 的 BASE_IMAGE（v0.35.0rc1）
 export MODEL=/path/to/DeepSeek-V4.1-Flash-1214-w4a8-Ascend
 
-bash start-server.sh                                          # 首次起服（自动建 tree-v0340、打补丁并冷编译静态算子）
+bash start-server.sh                                          # 首次起服（自动建 tree-v0350、打补丁、编译 INT8 OPP/绑定并冷编译静态算子）
 FORCE=1 WAIT=1 bash start-server.sh                           # 后续重启 + 等 READY + 自检（自动命中全部缓存，~5 min 就绪）
 DRY_RUN=1 bash start-server.sh                                # 只打印 docker 命令，不起容器
 PREPARE_ONLY=1 bash start-server.sh                           # 仅建树与校验（不重启、不碰卡）
 ```
 
-- **默认缓存自动命中**：同一宿主机使用同一 `NAME`（默认 `dsv41`）和相同参数重启时，`tree-v0340`、`triton`/`numba`/`pycache`/`static_kernel_compile_outputs` 与 `static_kernel_install_cache` 均会自动挂载复用；重启约 **5 min** 到 READY，首条请求 **< 1 s**（注：全新环境首次开启 `STATIC_KERNEL=1` 冷编译静态算子约需 **35 min**（已默认启用并发限流与孤儿进程回收，无僵尸进程风险），完成后后续重启即享受快加载；若曾因动态显存 profiling 导致 KV block 数 ±1–2 波动而未命中快加载，可按下方 `NUM_GPU_BLOCKS_OVERRIDE` 固定）。
+- **默认缓存自动命中**：同一宿主机使用同一 `NAME`（默认 `dsv41`）和相同参数重启时，`tree-v0350`、`custom_opp_int8kv`、`vllm_ascend_C`、`triton`/`numba`/`pycache`/`static_kernel_compile_outputs` 与 `static_kernel_install_cache` 均会自动挂载复用；重启约 **5 min** 到 READY（图捕获 **~28 s**，`init engine ~64 s`），首条请求 **< 1 s**（注：全新环境首次开启 `STATIC_KERNEL=1` 冷编译 48 个静态算子桶约需 **38 min**（已默认启用并发限流与孤儿进程回收，无僵尸进程风险），完成后后续重启即享受快加载；默认已通过 `NUM_GPU_BLOCKS_OVERRIDE=68000` 固定块数确保指纹稳定命中）。
 - 默认服务名 `DeepSeek-V4.1-Flash`，端口 `8000`，容器名 `dsv41`（`NAME` 可覆盖）。
 
 ### 2.2 进阶自定义（本地 SSD 缓存 / 外部 KV 池 / 多机共享仓库）
@@ -113,10 +103,10 @@ MODEL=/path/to/DeepSeek-V4.1-Flash-1214-w4a8-Ascend \
 NAME=dsv41 \
 MAXLEN=524288 \
 KV_OFFLOAD=1 \
-SRC_DIR=/var/cache/dsv41/tree-v0340 \
+SRC_DIR=/var/cache/dsv41/tree-v0350 \
 CACHE_DIR=/var/cache/dsv41/dsv41 \
 PYCACHE_DIR=/var/cache/dsv41/dsv41/pycache \
-NUM_GPU_BLOCKS_OVERRIDE=67793 \
+NUM_GPU_BLOCKS_OVERRIDE=68000 \
 FORCE=1 bash start-server.sh
 ```
 
@@ -131,7 +121,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 ## 3. 源码树机制
 
-首次运行会自动从镜像提取 `/vllm-workspace/{vllm-ascend,vllm}` 到 `tree-v0340/`（复用镜像内的 C++/Rust 构建产物），再按 `series.conf` 顺序应用补丁并写入 `.patches-applied`（记录序列指纹与镜像 ID）。
+首次运行会自动从镜像提取 `/vllm-workspace/{vllm-ascend,vllm}` 到 `tree-v0350/`（复用镜像内的 C++/Rust 构建产物），按 `series.conf` 顺序应用补丁并写入 `.patches-applied`（记录序列指纹与镜像 ID）；开启 `INT8_LONG_KV=1` 时会自动增量构建单算子 OPP（`$SRC_DIR/custom_opp_int8kv`）与 `vllm_ascend_C` 绑定并按源码指纹缓存复用。
 
 - 修改任意补丁或切换镜像 ID 时自动触发重建；强制重建只需删除 `$SRC_DIR/.patches-applied`。
 - 已有自定义源码树时可设 `SKIP_PREPARE=1`。
@@ -154,11 +144,12 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
 | `CUDAGRAPH_MODE` | `FULL_AND_PIECEWISE` | `FULL` 用于 decode，`PIECEWISE`（Breakable）用于短/残余 prefill；回退纯 decode 可设 `FULL_DECODE_ONLY` |
 | `PREFILL_CUDAGRAPH_SIZES` | `16,32,64,128,144,192,256,512` | Breakable `PIECEWISE` prefill 捕获桶（覆盖短/残余 prefill，超桶回退 eager + SWA replay） |
-| `DECODE_CUDAGRAPH_REQ_SIZES` | `1,2,3,4,5,6,8,10,12,14,16,20,24,28,32` | `FULL_AND_PIECEWISE` 下的 15 个 decode 请求数桶（对齐上游 `decode_cudagraph_capture_grid(32)`） |
+| `DECODE_CUDAGRAPH_REQ_SIZES` | `1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,28,32` | `FULL_AND_PIECEWISE` 下的 20 个 decode 请求数桶（补齐线上高并发热区奇数档位 `7,9,11,13,15`） |
 | `STATIC_KERNEL` | `1` | 静态算子编译优化（`enable_static_kernel=true`，首次冷编译，后续重启复用缓存） |
 | `SUPER_KERNEL` | `0` | 显式关闭 `enable_super_kernel`（避免 `enable_static_kernel=true` 自动开启导致每个 FULL 图 ~8 分钟不可缓存优化） |
-| `SRC_DIR` | `${BASE_TREE:-$HERE/tree}` | 打补丁后的源码树目录（本分支默认为 `tree-v0340`；NFS 共享仓库或多机并行重启时建议改到本地盘如 `/var/cache/dsv41/tree-v0340`） |
-| `NUM_GPU_BLOCKS_OVERRIDE` | `67793` | 默认在 `nope448_int8` + `0010` 模式下固定 `67793` 块，消除 `GPU_UTIL` 动态 profiling 的 ±1–2 block 抖动导致的 `static_kernel` 缓存失效；设 `0` 或 `auto` 可回退动态 profiling，关闭 `nope448_int8` 时自动回退动态 profiling |
+| `SRC_DIR` | `${BASE_TREE:-$HERE/tree}` | 打补丁后的源码树目录（本分支默认为 `tree-v0350`；NFS 共享仓库或多机并行重启时建议改到本地盘如 `/var/cache/dsv41/tree-v0350`） |
+| `INT8_LONG_KV` | `1` | 启用 `0013`（上游 `#23515` G64 INT8 长 KV，`--kv-cache-dtype int8_swa_bf16`）+ `0014`（Mooncake 外部池兼容）；设 `0` 回退 `0010` 无损 BF16 |
+| `NUM_GPU_BLOCKS_OVERRIDE` | `68000` | 默认在 `INT8_LONG_KV=1` 模式下固定 `68000` 块（稳态留 `1.77–1.81 GiB` HBM 余量），消除动态 profiling 抖动导致的 `static_kernel` 快照失效；设 `0` 或 `auto` 可回退动态 profiling |
 | `CACHE_DIR` | `$LOG_DIR/cache` | 编译与运行缓存根目录（含 `vllm_cache`、`kernel_meta`；建议指向本机 SSD 如 `/var/cache/dsv41/<name>`） |
 | `PYCACHE_DIR` | `$LOG_DIR/run/pycache` | Python `.pyc` 缓存宿主机目录（挂载至 `/workspace/run/pycache`，放本地盘可缩短导入与热启动） |
 | `TRITON_CACHE_DIR` | `$CACHE_DIR/triton` | Triton JIT 编译缓存宿主机目录（挂载至 `/root/.triton`，消除重启后首请求 JIT 编译卡顿） |
@@ -167,8 +158,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `STATIC_KERNEL_INSTALL_CACHE_DIR` | `$CACHE_DIR/static_kernel_install_cache` | `static_kernel` 预安装快照缓存目录（挂载至 `/workspace/static_kernel_install_cache`，命中指纹后 0.8s 一次性加载） |
 | `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD` | `1`（环境变量） | 启用 `0008` 静态算子预安装快照快加载（设 `0` 可回退逐桶检查流程） |
 | `VLLM_ASCEND_V41_COMPACT_KV_SLOTS` | `1`（环境变量） | 启用 `0010` 无损 Super-Slot KV 紧凑打包，消除 C2 对齐空洞，KV 容量 `4.02M → 5.44M`；设 `0` 回退原生布局 |
-| `VLLM_ASCEND_V41_LONG_KV_QUANT` | `nope448_int8` | 启用 `0011` 长 KV NoPE-448 per-token 对称 `int8` + RoPE-64 BF16 量化压缩，KV 总容量进一步提升至 `7.37M` tokens（`7.03x @ 1M`）；设 `off` / `none` 回退 `0010` 无损 BF16 |
-| `CUSTOM_OPP_DIR` | `$SRC_DIR/custom_opp_smla_kv8` | `0011` 自定义 `sparse_flash_mla` AscendC OPP 缓存目录；首次按镜像 ID 与算子源码指纹自动编译并落盘缓存，后续重启直接挂载复用 |
+| `CUSTOM_OPP_INT8KV_DIR` | `$SRC_DIR/custom_opp_int8kv` | `0013` 自定义 `sparse_flash_mla_int8_kv` AscendC OPP 缓存目录；首次按镜像 ID 与算子源码指纹自动增量编译并落盘，后续重启直接挂载复用 |
 | `VLLM_ASCEND_STATIC_KERNEL_JOBS` | `96` | `op_compiler` 并发编译作业上限（配合 `TE_PARALLEL_COMPILER=1`、`CANN_KNOWLEDGE_BANK_PROCESS_NUM=1`、`MAX_COMPILE_CORE_NUMBER=1` 与 `PR_SET_CHILD_SUBREAPER` 抑制并发风暴与孤儿 `RouteServer` 僵尸，单桶冷编约提速 1.81×） |
 | `VLLM_ASCEND_STATIC_KERNEL_OP_CACHE` | `1` | 按算子内容 SHA-256 的跨配置增量静态核缓存（落盘至 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/`；修改 `BAT` 或图桶表触发桶级未命中时仅编译新增算子，设 `0` 关闭） |
 | `CUDAGRAPH_SIZES` | 34 桶 | `FULL_DECODE_ONLY` 等非 piecewise 模式兼容桶表（上游 27 桶 + 补 7 个 `6N`） |
@@ -176,11 +166,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB；`KV_HUGEPAGES=auto|1|0`，默认 `auto` 自动挂载宿主机 `/dev/hugepages`） |
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
 | `PASSTHRU_ENVS_STR` | 6 gate + AIV + Breakable | 覆盖会整串替换；仅追加时请保留默认 6 个 gate、`HCCL_OP_EXPANSION_MODE=AIV` 与 `VLLM_USE_BREAKABLE_CUDAGRAPH=1` |
-| `VLLM_1214_PATCH` | `1` | 启用 `vllm-1214.patch`（`0` 回退原 `vllm.patch`） |
-| `EC_PATCH` | `1` | 启用 `vllm-ec.patch` 并注入 encoder 缓存与计算预算环境变量 |
-| `VLLM_TTFT_CPU_OPT_PATCH` | `1` | 启用 `vllm-ttft-cpu-opt.patch`（`DecodeStream` 32-token 后缀窗口、`validate_token_ids` C 级快路径、`array('i')` 零拷贝 SHA-256 block hash） |
-| `ENCODER_CACHE_TOKENS` | `32768` | 控制 `encoder_cache_size`（缓解多模态 prefix-cache 场景调度卡死，仅 `EC_PATCH=1` 生效） |
-| `ENCODER_COMPUTE_TOKENS` | `0` | 控制单步 `max_num_encoder_input_tokens`（`0` 表示沿用 `BAT`，保持 `0` 以防 profiling 显存/OOM 风险） |
+| `VLLM_TTFT_CPU_OPT_PATCH` | `1` | 启用 `vllm-ttft-cpu-opt.patch`（`validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash；`detokenizer` 已由上游 `v0.35` 内置） |
 | `MM_ENCODER_PARALLEL` | `1` | 启用 `1001-mm-encoder-data-parallel.patch` 视觉编码器 TP 数据并行 |
 | `MM_ENCODER_TP_MODE` | `data` | 多模态编码器 TP 模式（`data` \| `weights`，仅 `MM_ENCODER_PARALLEL=1` 生效，透传 `--mm-encoder-tp-mode`） |
 
@@ -214,8 +200,8 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
     curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
     ```
 - **静态算子缓存与快照快加载（`STATIC_KERNEL=1` + `0008`）**：
-  - **首次启动与常规重启**：首次冷启动对 38 张图（8 `PIECEWISE` + 15 `FULL` + 15 `dspark FULL`）执行静态算子编译，总耗时约 **35 分钟**（通过 `VLLM_ASCEND_STATIC_KERNEL_JOBS=96` + 单核 `TE_PARALLEL_COMPILER=1` + `PR_SET_CHILD_SUBREAPER` 包装抑制多卡进程风暴并保证编译期零僵尸）；产物持久化至 `$STATIC_KERNEL_CACHE_DIR`（`.run` 与 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/` 单算子缓存，变更 `BAT` 或桶配置时仅增量编译 miss 算子），并在图捕获结束后自动向 `$STATIC_KERNEL_INSTALL_CACHE_DIR/sk_<fp>/` 保存预安装快照（含 CANN、卡型、模型/量化/并行度、图桶表、`NUM_GPU_BLOCKS` 等完整指纹）。
-  - **后续重启秒级加载**：指纹一致时，8 个 rank 在图捕获前通过 `_aclnn_reselect_static_kernel_with_path` 约 **0.8 s** 一次性加载预安装快照，跳过 38 次逐桶 Gloo 同步与 `.run` 校验安装，`Graph capturing` 从 ~241 s 降至 **~22 s**，总起服耗时约 **5 分钟**。指纹任一项变化时自动回退增量/标准流程并生成新快照；设 `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD=0` 可关闭快加载，`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE=0` 可关闭单算子增量缓存，设 `STATIC_KERNEL=0` 可跳过静态算子编译。
+  - **首次启动与常规重启**：首次冷启动对 48 张图（8 `PIECEWISE` + 20 `FULL` + 20 `dspark FULL`）执行静态算子编译，总耗时约 **38 分钟**（通过 `VLLM_ASCEND_STATIC_KERNEL_JOBS=96` + 单核 `TE_PARALLEL_COMPILER=1` + `PR_SET_CHILD_SUBREAPER` 包装抑制多卡进程风暴并保证编译期零僵尸）；产物持久化至 `$STATIC_KERNEL_CACHE_DIR`（`.run` 与 `$STATIC_KERNEL_CACHE_DIR/static_kernel_op_cache/` 单算子缓存，变更 `BAT` 或桶配置时仅增量编译 miss 算子），并在图捕获结束后自动向 `$STATIC_KERNEL_INSTALL_CACHE_DIR/sk_<fp>/` 保存预安装快照（含 CANN、卡型、模型/量化/并行度、图桶表、`NUM_GPU_BLOCKS` 等完整指纹）。
+  - **后续重启秒级加载**：指纹一致时，8 个 rank 在图捕获前通过 `_aclnn_reselect_static_kernel_with_path` 约 **1.8 s** 一次性加载预安装快照，跳过全部 48 个桶的逐桶同步与安装，`Graph capturing` 从 `2248 s` 降至 **`28 s`**，`init engine` 降至 **`64 s`**，总起服耗时约 **5 分钟**。指纹任一项变化时自动回退增量/标准流程并生成新快照；设 `VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD=0` 可关闭快加载，`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE=0` 可关闭单算子增量缓存，设 `STATIC_KERNEL=0` 可跳过静态算子编译。
   - **跨机器缓存复用**：相同卡型（910B3）、驱动与 CANN / 镜像版本间可直接复用。若目标机希望首启即达到 ~5 min 快启动，可直接同步整个 `$CACHE_DIR`（包含 `static_kernel_install_cache/`、`static_kernel_compile_outputs/`、`triton/`、`numba/`、`vllm_cache/`）；若只需跨机免重编、减小传输体积，也可仅导出 `static_kernel_cache/CANN-*.json` 与索引引用的 `.run` 文件（合计约 **34 MB**，目标机首启将自动基于它重装并生成本地快照，约 7.5 min）。注意因索引使用 `fcntl.flock` 文件锁，请复制到目标机**各自独立**的目录，不要多机并发写入同一共享目录：
     ```bash
     # 方式 A（完整同步，目标机首启即命中 fast-reload 与 Triton 缓存，~5 min 就绪）：
@@ -276,7 +262,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-默认包含 **12 个 `vllm-ascend` 补丁（`series.conf` 11 个 + 可选 `1001`）+ 3 个 `vllm` 侧补丁（`vllm-1214.patch` + 可选 `vllm-ec.patch` + 可选 `vllm-ttft-cpu-opt.patch`）**：
+默认包含 **13 个 `vllm-ascend` 补丁（`series.conf` 12 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁（`vllm.patch` + 可选 `vllm-ttft-cpu-opt.patch`）**：
 
 | 补丁 | 作用 |
 |---|---|
@@ -289,15 +275,14 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0008-static-kernel-fast-reload.patch` | `compilation/static_kernel.py` + `worker/worker.py`：预安装快照指纹与 `_aclnn_reselect_static_kernel_with_path` 秒级快加载；限制 `op_compiler` 并发（`VLLM_ASCEND_STATIC_KERNEL_JOBS`）并注入 `PR_SET_CHILD_SUBREAPER` 回收孤儿 `RouteServer` 进程；按算子 SHA-256 缓存实现跨配置增量静态核编译（`VLLM_ASCEND_STATIC_KERNEL_OP_CACHE`） |
 | `0009-dsa-v41-eager-single-stream-qkv.patch` | `attention/dsa_v41.py`：eager prefill 阶段旁路 `_multistream_qkv` 多流同步，降低 Host 下发开销并改善长 Prefill 期间混批 Decode 抖动 |
 | `0010-v41-compact-kv-slots.patch` | `models/deepseek_v41/cache_config.py` + `ops/triton/compressor/compressor_triton.py`：Super-Slot 无损 KV 紧凑打包（`L2+L8` 合并进 1 个 Super-Slot、仅在兼容槽位做 SWA/State 别名并转置防冲突、Triton 压缩器支持非连续 `state_cache.stride(0)`），在零精度损失下将可用物理块提升 `+46.5%`（`34,184 → 50,076`）、NPU KV 总容量提升 `+35.4%`（`4.02M → 5.44M` tokens），由 `VLLM_ASCEND_V41_COMPACT_KV_SLOTS`（默认 `1`）控制 |
-| `0011-v41-long-kv-int8.patch` | `cache_config.py` + `dsa_v41.py` + `pack_long_kv_int8.py` + `patch_attn_utils.py` + `utils.py` + `envs.py` + `static_kernel.py` + `csrc/attention/sparse_flash_mla`：长 KV `nope448_int8` 存储压缩（608B/head，tail 存储 16 路重复 `fp16` scale）、AscendC SMLA OPP 核内解量化（解耦 `inputBuff1`/`inputBuff2` 双缓冲、零 UB→UB `DataCopy`、全 16 行单块 `fp16` scale 向量反量化与提前 `V_MTE2` 释放）、融合 Triton 量化写缓存、C2 `common_v41_metadata` bundle 复用修复、同物理规格 SWA/State `AttentionGroup` 合并与 `0008` 快照指纹扩展；NPU KV 容量从 `5.44M → 7.37M` tokens（`7.03x @ 1M`，`num_blocks=67,793`），精度评测通过（`ppl_all -0.023%`、`ppl_long_kv +0.056%`、`ppl_deep +0.065%`，Needle `15/15`，BoolQ `20/20`，Math `10/10`），由 `VLLM_ASCEND_V41_LONG_KV_QUANT`（默认 `nope448_int8`）控制 |
-| `0012-v41-batch-swa-dispatch.patch` | `packed_cache_slot_mapping.py` + `attn_utils.py` + `dspark_swa_indices.py` + `dsa_v1.py` + `dsa_v41.py`：2D 批量 SWA 槽位映射（20 target SWA 组与 2 draft SWA 组分别合并为单次 kernel launch）、持久 ACLGraph 缓冲区、Draft KV 组共享 `dspark_swa_indices` 与 `aclnnSparseFlashMlaMetadata`、Compressor state 组共享 metadata，消除 25-group Host 下发开销（对 `nope448_int8` 与 BF16 均生效） |
+| `0012-v41-batch-swa-dispatch.patch` | `packed_cache_slot_mapping.py` + `dsa_v41.py`：适配 `v0.35` 上游 `#25662`/`#25588` 与 `0013` `batch_swa_slot_mapping` 协同 |
+| `0013-v41-int8-long-kv-pr23515.patch` | 上游 `vllm-ascend#23515`（`f3db55e018`）G64 INT8 长 KV 量化（`--kv-cache-dtype int8_swa_bf16`，`544 B/row`）+ `sparse_flash_mla_int8_kv` AscendC OPP 与 `torch_binding`，由 `INT8_LONG_KV`（默认 `1`）控制 |
+| `0014-v41-int8-long-kv-mooncake.patch` | `ascend_config.py` + `ascend_store/cache_config.py`：放行 `AscendStoreConnector` 外部 KV 池与 `#23515` 共存，并在 `infer_group_cache_families` 追加 `_int8g64` 后缀隔离 BF16 池键 |
 | `1001-mm-encoder-data-parallel.patch` | `vision.py` + `vl_model.py`：V4.1 视觉编码器 TP 数据并行（多图按 patch 数负载均衡分片编码，由 `MM_ENCODER_PARALLEL` 控制） |
-| `vllm-1214.patch` | 默认启用（替代原 `vllm.patch`，由 `VLLM_1214_PATCH` 控制）：1214 官方 `_Prompt` 控制 token 边界编码、scheduler 延迟请求限频诊断日志、Ascend Triton `thinking_budget.py` `int32` 类型修复、`tokenize_prompt` 改用 `encode_batch` 释放 GIL 避免高并发长 prompt TTFT 退化 |
-| `vllm-ec.patch` | 默认启用（由 `EC_PATCH` 控制）：`vllm/config/scheduler.py` 解耦 `encoder_cache_size` 与单步 compute 预算，缓解多模态 prefix-cache 场景调度卡死 |
-| `vllm-ttft-cpu-opt.patch` | 默认启用（由 `VLLM_TTFT_CPU_OPT_PATCH` 控制）：`vllm/v1/engine/detokenizer.py`（`DecodeStream` 仅传 prompt 末尾 32 token，消除 128K 长上下文主线程 GIL 阻塞）、`vllm/renderers/base.py`（`validate_token_ids` 对 `array.array` 全 10 种整型 typecode `bBhHiIlLqQ` 走 C 级 min/max 快路径）、`vllm/v1/core/kv_cache_utils.py`（`array('i')` 零拷贝 `memoryview` + domain-separated SHA-256 快路径，降 `EngineCore` 请求入队哈希开销） |
-| `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 零宽空格逃逸防护（仅 `VLLM_1214_PATCH=0` 时回退使用） |
+| `vllm-ttft-cpu-opt.patch` | 默认启用（由 `VLLM_TTFT_CPU_OPT_PATCH` 控制）：`vllm/renderers/base.py`（`validate_token_ids` 对 `array.array` 全 10 种整型 typecode 走 C 级 min/max 快路径）与 `vllm/v1/core/kv_cache_utils.py`（`array('i')` 零拷贝 `memoryview` + SHA-256 快路径）；`detokenizer` 已由 `v0.35` 上游内置 |
+| `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 零宽空格逃逸与空 developer content 保护 |
 
-> 注：原 `0003-dsa-v1-o-proj-2d.patch` 已由上游 `#21782` 合入，在 `v0.34.0rc1` 中退役；原 `0101`（MRV2 抢占恢复修复）已由上游内置。
+> 注：原 `0003`、`0101`、`vllm-ec.patch`、`vllm-1214.patch` 均已由上游内置并退役；原 `0011-v41-long-kv-int8.patch` 在 `v0.35.0rc1` 分支中由上游方案 `0013`（`#23515`）+ `0014` 替代。
 
 ---
 
