@@ -685,7 +685,7 @@ index 2ad39613b..1b37bf3c5 100644
 +
 +        if not (
 +            sk_mod._use_process_isolation
-+            and sk_mod._owns_install_path == os.getpid()
++            and getattr(sk_mod, "_owned_install_pid", getattr(sk_mod, "_owns_install_path", None)) == os.getpid()
 +            and sk_mod._current_install_path is not None
 +        ):
 +            return
