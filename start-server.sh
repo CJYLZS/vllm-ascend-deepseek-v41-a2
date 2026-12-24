@@ -104,6 +104,8 @@ esac
 SRC_DIR="${SRC_DIR:-${BASE_TREE:-$HERE/tree}}"
 # PGO 版 libpython（见 README §5）。路径来自 base.conf 的 BASE_PGO_SO_REL；
 # 落点由 base_pgo_dest 探测镜像决定，不再写死 python 版本号。
+PGO_SO_EXPLICIT=0
+[ -z "${PGO_SO:-}" ] || PGO_SO_EXPLICIT=1
 PGO_SO="${PGO_SO:-}"
 [ -n "$PGO_SO" ] || [ -z "${BASE_PGO_SO_REL:-}" ] || PGO_SO="$HERE/$BASE_PGO_SO_REL"
 [ -z "$PGO_SO" ] || PGO_SO="$(readlink -m "$PGO_SO")"
@@ -125,18 +127,18 @@ STATIC_KERNEL_CACHE_DIR="${STATIC_KERNEL_CACHE_DIR:-$CACHE_DIR/static_kernel_com
 STATIC_KERNEL_INSTALL_CACHE_DIR="${STATIC_KERNEL_INSTALL_CACHE_DIR:-$CACHE_DIR/static_kernel_install_cache}"
 # Super-Slot 无损 KV 紧凑打包（0010，默认开）与长 KV int8 量化（0011，默认 nope448_int8）。
 VLLM_ASCEND_V41_COMPACT_KV_SLOTS="${VLLM_ASCEND_V41_COMPACT_KV_SLOTS:-1}"
-VLLM_ASCEND_V41_LONG_KV_QUANT="${VLLM_ASCEND_V41_LONG_KV_QUANT:-nope448_int8}"
+_has_0011=0
+grep -q '^0011-' "$HERE/series.conf" 2>/dev/null && _has_0011=1
+_default_kv_quant="none"
+[ "$_has_0011" = "1" ] && _default_kv_quant="nope448_int8"
+VLLM_ASCEND_V41_LONG_KV_QUANT="${VLLM_ASCEND_V41_LONG_KV_QUANT:-$_default_kv_quant}"
 case "${VLLM_ASCEND_V41_LONG_KV_QUANT,,}" in
   ""|0|false|off|none|bf16) VLLM_ASCEND_V41_LONG_KV_QUANT="none" ;;
   nope448_int8) VLLM_ASCEND_V41_LONG_KV_QUANT="nope448_int8" ;;
   *) echo "FATAL: VLLM_ASCEND_V41_LONG_KV_QUANT=$VLLM_ASCEND_V41_LONG_KV_QUANT（应为 nope448_int8 或 off/none）" >&2; exit 2 ;;
 esac
-# 0011 未进 series 时（如阶段 A）强制 none 并跳过 OPP 构建，避免误建原生算子：
-# 否则下面的指纹/构建块会对未打补丁的 sparse_flash_mla_vllm 白建一份 OPP 或误报。
-if ! grep -q '^0011-' "$HERE/series.conf" 2>/dev/null; then
-  if [ "${VLLM_ASCEND_V41_LONG_KV_QUANT+x}" = "x" ] && [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" != "none" ]; then
-    echo "[start] 注意：series.conf 未启用 0011，VLLM_ASCEND_V41_LONG_KV_QUANT=$VLLM_ASCEND_V41_LONG_KV_QUANT 强制回退 none（跳过 OPP 构建）" >&2
-  fi
+if [ "$_has_0011" = "0" ] && [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" != "none" ]; then
+  echo "[start] 注意：series.conf 未启用 0011，VLLM_ASCEND_V41_LONG_KV_QUANT=$VLLM_ASCEND_V41_LONG_KV_QUANT 强制回退 none（跳过 OPP 构建）" >&2
   VLLM_ASCEND_V41_LONG_KV_QUANT="none"
 fi
 CUSTOM_OPP_DIR="${CUSTOM_OPP_DIR:-$SRC_DIR/custom_opp_smla_kv8}"
@@ -672,8 +674,14 @@ fi
 
 PGO_MOUNTS=()
 PGO_DEST_EFF=""          # 预置：PREPARE_ONLY 的收尾行会引用它（set -u）
+if [ -n "$PGO_SO" ] && [ ! -f "$PGO_SO" ]; then
+  if [ "$PGO_SO_EXPLICIT" = "1" ]; then
+    echo "FATAL: PGO_SO=$PGO_SO 不存在" >&2; exit 1
+  fi
+  echo "[start] 未找到默认 PGO 产物（$PGO_SO），跳过 PGO；可参考 README §5 下载 Release 产物或自编（降 ~3-5% 时延）" >&2
+  PGO_SO=""
+fi
 if [ -n "$PGO_SO" ]; then
-  [ -f "$PGO_SO" ] || { echo "FATAL: PGO_SO=$PGO_SO 不存在" >&2; exit 1; }
   # ★ 落点必须**探测镜像**，不能写死 /usr/local/python3.12.13/…
   #   基座从 rc2 换到 v0.30.0 时 python 从 3.12.13 变成 3.12.16。路径写死旧版本时
   #   docker 会自动创建那个不存在的父目录、挂载"成功"、解释器根本不加载它
