@@ -16,7 +16,7 @@
 ### Decode 稳态吞吐与时延（`512K` 上下文启动）
 
 > 以下由 [`bench/bench.py`](bench/bench.py) 实测（`reps=3` 取中位数，prefix cache 预热 / 共享前缀稳态 Decode，`ignore_eos=True`）。`每步 ITL` 为引擎单步耗时（`ITL_step`，ms/步）；为消除 MTP 接受率 `A_spec` 随采样内容的波动，单流与聚合吞吐统一按固定 **`A = 3 / 4 / 5`** 归一化：
-> $\text{TPS}_{\text{stream}}(A) = 1000 \times A / \text{ITL}_{\text{step}}$，$\text{TPS}_{\text{agg}}(A) = C \times \text{TPS}_{\text{stream}}(A)$。
+> `TPS_stream(A) = 1000 × A / ITL_step`，`TPS_agg(A) = C × TPS_stream(A)`。
 
 **短上下文问答（`8K → 1K`）**：
 
