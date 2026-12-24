@@ -9,7 +9,7 @@
 ## 实测数据
 
 单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，
-配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，20 个 decode 桶 `[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8` + `0013` 上游 `#23515` G64 INT8 长 KV（`--kv-cache-dtype int8_swa_bf16`）+ `0014` Mooncake 外部 KV 池适配 + `0012` 批量 SWA 协同 + `vllm-ttft-cpu-opt.patch`，
+配置为 V2 runner + 6 个 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + `VLLM_USE_BREAKABLE_CUDAGRAPH=1`（`FULL_AND_PIECEWISE`，20 个 decode 桶 `[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,20,24,28,32]` + 8 个 prefill 桶 `[16..512]` + SWA bounded replay）+ `STATIC_KERNEL=1`（`enable_static_kernel=true`、`enable_super_kernel=false`）+ `0005` 槽位映射标量化 + `0006` TP8 Indexer QLI 按请求分片 + `--renderer-num-workers 8` + `0013` 上游 `#23515` G64 INT8 长 KV（`--kv-cache-dtype int8_swa_bf16`）+ `0014` Mooncake 外部 KV 池适配 + `0015` 上游 `#28032` `HcPre`/`A8W4 GMM` 核优化 + `0012` 批量 SWA 协同 + `vllm-ttft-cpu-opt.patch`，
 `max_model_len=524288`、`NUM_GPU_BLOCKS_OVERRIDE=68000`、KV 外部池 `16 GB/rank`（128 GiB/机）。
 
 **8K prompt → 1024 输出**（`SK=1` + `INT8_LONG_KV=1` + `KV_OFFLOAD=1`）：
@@ -24,7 +24,21 @@
 | A_spec | 4.69 | 4.18 | 3.37 | 3.68 | 3.80 | 3.74 |
 | TTFT (s) | **0.172** | **0.362** | **0.533** | **0.608** | **0.535** | **0.756** |
 
-**128K prompt → 256 输出**（`c=1`，prefix cache 预热）：`SK=1` **每步 ITL `24.07 ms`**、**TTFT `0.590 s`**（`A_spec=2.93`；`SK=0` 为 `26.38 ms / 0.579 s`）。
+**128K prompt → 256 输出**（`c=1`，prefix cache 预热）：`SK=1` **每步 ITL `24.07 ms`**、**TTFT `0.590 s`**（`A_spec=2.93`；`SK=0` 为 `26.38 ms / 0.579 s`）。叠加 `0015`（`PR #28032` AscendC `HcPre` + `A8W4 GMM` 核优化）后单卡 A2 `NPUGraph` 实测 `HcPre` `bs=4~16` 降 **20%~24.6%**、`GMM` `c=1` 降 **12.8%**（精度逐 bit 一致，`max_abs=0`），8 卡端到端 `12K Needle` 精确召回、`8K c=1` `103.45 tok/s`（`out=256`，`ITL=23.42 ms`）、`128K c=1` `ITL=23.73 ms`。
+
+**冷启动多并发 Prefill 速度**（独立无重复 prompt，prefix cache `cached=0`，`max_tokens=1`，`SK=1 + INT8_LONG_KV=1 + KV_OFFLOAD=1 + 0015`）：
+
+| Prompt 长度 | 并发 | TTFT p50 (s) | TTFT max / Wall (s) | 聚合 Prefill 速度 (tok/s) | 单流均速 (tok/s) |
+|---|---|---:|---:|---:|---:|
+| ~7K（6,866 tok） | 1 | 0.749 | 0.751 | **9,148** | 9,161 |
+| ~7K（6,865 tok） | 4 | 1.753 | 2.453 | **11,193** | 4,097 |
+| ~7K（6,865 tok） | 8 | 2.901 | 4.743 | **11,579** | 2,406 |
+| ~7K（6,866 tok） | 16 | 5.018 | 9.410 | **11,675** | 1,355 |
+| ~27K（27,262 tok） | 1 | 2.527 | 2.527 | **10,787** | 10,790 |
+| ~27K（27,265 tok） | 4 | 5.909 | 9.265 | **11,771** | 4,627 |
+| ~27K（27,266 tok） | 8 | 10.260 | 18.218 | **11,973** | 2,657 |
+| ~109K（109,065 tok） | 1 | 9.906 | 9.907 | **11,009** | 11,010 |
+| ~109K（109,065 tok） | 4 | 24.516 | 39.140 | **11,146** | 4,442 |
 
 - **HBM KV 容量与余量**：默认锁定 `NUM_GPU_BLOCKS_OVERRIDE=68000`（`6,423,708 tokens / 12.25x @ 524K`，`7,391,993 tokens / 7.05x @ 1M`；动态 profiling 约 `69,415` 块 / `6.56M tokens @ 524K`，较裸 `v0.35` BF16 `3.70M / 7.05x @ 524K` 提升 **+73.7%**），`8K(c=32) + 128K` 压测后 8 卡真实 HBM 占用 `63,685–63,726 / 65,536 MB`（剩余 **`1.77–1.81 GiB`**）；设 `INT8_LONG_KV=0` 可回退 `0010` 无损 BF16（`4.66M / 8.88x @ 524K`）
 - **外部 KV 池**：8/8 rank 登记 **128 GiB**（`16 GB/rank`）
