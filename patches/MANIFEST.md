@@ -18,7 +18,7 @@
 | `patches/0007-breakable-piecewise-swa-replay.patch` | `L3 local-only` | 上游 `#24914`/`#26129` | `slimmed-v0.35` | 精简保留 Breakable ACLGraph 与 SWA replay 协同及 Engram 缓冲同步 |
 | `patches/0008-static-kernel-fast-reload.patch` | `L2 upstreamable` (暂缓) | 计划 PR #6/#7/#9 | `rebased-v0.35` | 适配 `v0.35` `#23886` 原生 `static_kernel_compile_jobs` 与 `torch_npu` `_owned_install_pid`，保留 subreaper、算子级 SHA-256 缓存与预安装快照秒级快加载 |
 | `patches/0009-dsa-v41-eager-single-stream-qkv.patch` | `L3 local-only` | — | `rebased-v0.35` | A2 eager 单流 QKV |
-| `patches/0010-v41-compact-kv-slots.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27187` (OPEN) | `rebased-v0.35` | `compressor_triton.py` 非连续 ring stride 已提 `#27187`；BF16 回退模式（`INT8_LONG_KV=0`）下生效（`4.66M / 8.88x @ 524K`） |
+| `patches/0010-v41-compact-kv-slots.patch` | `L2 upstreamable` (部分) | `vllm-ascend#27187` (OPEN) | `rebased-v0.35` | `compressor_triton.py` 非连续 ring stride 已提 `#27187`；BF16 回退模式（`INT8_LONG_KV=0`）下生效（`4.66M / 8.88x @ 512K`） |
 | `patches/0012-v41-batch-swa-dispatch.patch` | `L1/L2` (混合) | 上游 `#25662`/`#25588`, `#27170` | `rebased-v0.35` | 适配 `#25662`/`#25588` 与 `#23515` `batch_swa_slot_mapping` 协同 |
 | `patches/0013-v41-int8-long-kv-pr23515.patch` | `L1 upstream-backport` | `vllm-ascend#23515` (OPEN, `f3db55e018`) | `backported-v0.35` | 上游 G64 INT8 长 KV 量化（`--kv-cache-dtype int8_swa_bf16`，`544 B/row`）+ `sparse_flash_mla_int8_kv` AscendC OPP 与 `torch_binding`；待 `#23515` 合入后退休 |
 | `patches/0014-v41-int8-long-kv-mooncake.patch` | `L2 upstreamable` | 关联 `#23515` | `local-v0.35` | 放行 `AscendStoreConnector` 外部 KV 池与 `#23515` 共存，并在 `infer_group_cache_families` 追加 `_int8g64` 后缀隔离 BF16 池键 |

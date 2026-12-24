@@ -159,7 +159,7 @@ BINDING_FINGERPRINT_FILE="${BINDING_FINGERPRINT_FILE:-$SRC_DIR/.binding-fingerpr
 # 导致的 static_kernel 快照未命中；传 NUM_GPU_BLOCKS_OVERRIDE=0 或 auto 可回退动态 profiling。
 if [ "${NUM_GPU_BLOCKS_OVERRIDE+set}" != "set" ]; then
   if [ "$INT8_LONG_KV" = "1" ]; then
-    # #23515 G64 INT8（256 KiB/块，524K 实测 profiling 69415 块、SK=0 余 1.45 GiB）；
+    # #23515 G64 INT8（256 KiB/块，512K 实测 profiling 69415 块、SK=0 余 1.45 GiB）；
     # 固定 68000 块（留 ~1.5 GiB SK=1 HBM 缓冲、容量 6.42M tokens / 12.25x），消除 ±1 块抖动导致 0008 快照未命中。
     NUM_GPU_BLOCKS_OVERRIDE="68000"
   elif [ "$VLLM_ASCEND_V41_LONG_KV_QUANT" = "nope448_int8" ] && [ "$VLLM_ASCEND_V41_COMPACT_KV_SLOTS" = "1" ]; then
