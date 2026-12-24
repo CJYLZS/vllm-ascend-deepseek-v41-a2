@@ -423,6 +423,7 @@ if [ "$need_prepare" = "1" ]; then
     esac
     [ -e "$target" ] && { echo "[start]   清空旧 $sub"; rm -rf -- "$target"; }
   done
+  rm -f "$BINDING_FINGERPRINT_FILE"
   mkdir -p "$SRC_DIR/vllm-ascend" "$SRC_DIR/vllm"
   docker run --rm --entrypoint tar "$IMAGE" -C /vllm-workspace -cf - \
       --exclude='vllm-ascend/csrc/build' --exclude='vllm-ascend/csrc/build_cache' \
