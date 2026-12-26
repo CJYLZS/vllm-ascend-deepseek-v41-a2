@@ -1,0 +1,228 @@
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -86,6 +86,143 @@
+ 
+ V41_METADATA_BUFFER_SIZE = 1024
+ 
++# Fused interleave partial-RoPE + BF16 SWA paged scatter (Triton, M-gated).
++# Default ON for M <= 32 (decode c=1..4 at SPEC_TOKENS=5); above the gate
++# falls back to production _apply_rotary + scatter_cache_sk (zero overhead
++# at high concurrency and prefill). Compatible with INT8_LONG_KV=1 because
++# SWA cache stays BF16.
++_V41_TRITON_ROPE_SCATTER = os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_SCATTER", "1") != "0"
++try:
++    _V41_TRITON_ROPE_MAX_M = int(os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_MAX_M", "32"))
++except Exception:  # noqa: BLE001
++    _V41_TRITON_ROPE_MAX_M = 32
++_ROPE_SCATTER_WARMED = False
++
++try:
++    import triton as _triton
++    import triton.language as _tl
++
++    tl = _tl  # resolved in module globals by Triton JIT
++    _TRITON_ROPE_OK = True
++except Exception:  # noqa: BLE001
++    _triton = None  # type: ignore[assignment]
++    _tl = None  # type: ignore[assignment]
++    tl = None  # type: ignore[assignment]
++    _TRITON_ROPE_OK = False
++
++if _TRITON_ROPE_OK:
++
++    @_triton.jit
++    def _dsv41_rope_scatter_kernel(
++        kv_ptr,
++        cos_ptr,
++        sin_ptr,
++        coords_ptr,
++        cache_ptr,
++        kv_stride,
++        cos_stride,
++        block_stride,
++        row_stride,
++        BLOCK: _tl.constexpr,
++        ROPE_OFF: _tl.constexpr,
++    ):
++        m = tl.program_id(0)
++        blk = tl.load(coords_ptr + m * 2).to(tl.int64)
++        row = tl.load(coords_ptr + m * 2 + 1).to(tl.int64)
++        valid = blk >= 0
++        base = cache_ptr + blk * block_stride + row * row_stride
++        ks = kv_stride
++        offs = tl.arange(0, BLOCK)
++        vals = tl.load(kv_ptr + m * ks + offs)
++        tl.store(base + offs, vals, mask=valid & (offs < ROPE_OFF))
++        o32 = tl.arange(0, 32)
++        e = tl.load(kv_ptr + m * ks + ROPE_OFF + 2 * o32).to(tl.float32)
++        o = tl.load(kv_ptr + m * ks + ROPE_OFF + 2 * o32 + 1).to(tl.float32)
++        c = tl.load(cos_ptr + m * cos_stride + 2 * o32).to(tl.float32)
++        s = tl.load(sin_ptr + m * cos_stride + 2 * o32).to(tl.float32)
++        tl.store(base + ROPE_OFF + 2 * o32, (e * c - o * s).to(tl.bfloat16), mask=valid)
++        tl.store(base + ROPE_OFF + 2 * o32 + 1, (o * c + e * s).to(tl.bfloat16), mask=valid)
++
++else:
++    _dsv41_rope_scatter_kernel = None  # type: ignore[assignment]
++
++
++def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bool:
++    """Fused interleave-RoPE + BF16 SWA scatter. Returns True iff cache written."""
++    global _ROPE_SCATTER_WARMED
++    if not _V41_TRITON_ROPE_SCATTER or not _TRITON_ROPE_OK:
++        return False
++    state = owner.__dict__.setdefault("_dsv41_rope_scatter_state", {}) if owner is not None else None
++    if state is not None and state.get("eligible") is False:
++        return False
++    try:
++        m_tokens = int(kv_normed.shape[0])
++        if m_tokens == 0 or m_tokens > _V41_TRITON_ROPE_MAX_M or cos is None or sin is None:
++            return False
++        try:
++            capturing = bool(torch.npu.is_current_stream_capturing())
++        except Exception:  # noqa: BLE001
++            capturing = False
++        if capturing and not _ROPE_SCATTER_WARMED:
++            return False
++        if state is not None and state.get("eligible") is True:
++            kv_stride, cos_stride, blk_stride, row_stride = state["strides"]
++            cache = attn.dsa_attn.kv_cache[0]
++            coords = swa_metadata.slot_mapping[:m_tokens]
++            cos2 = cos.reshape(m_tokens, 64)
++            sin2 = sin.reshape(m_tokens, 64)
++            _dsv41_rope_scatter_kernel[(m_tokens,)](  # type: ignore[misc]
++                kv_normed, cos2, sin2, coords, cache,
++                kv_stride, cos_stride, blk_stride, row_stride,
++                BLOCK=512, ROPE_OFF=448,
++            )
++            return True
++        if getattr(attn, "packed_cache_ops", None) is not None:
++            if state is not None:
++                state["eligible"] = False
++            return False
++        if kv_normed.dtype != torch.bfloat16 or kv_normed.dim() != 2 or kv_normed.shape[1] != 512 or kv_normed.stride(1) != 1:
++            if state is not None:
++                state["eligible"] = False
++            return False
++        cache = attn.dsa_attn.kv_cache[0]
++        if cache.dtype != torch.bfloat16 or cache.dim() != 3 or cache.shape[2] != 512:
++            if state is not None:
++                state["eligible"] = False
++            return False
++        if cache.stride(2) != 1 or cache.stride(1) != 512:
++            if state is not None:
++                state["eligible"] = False
++            return False
++        coords = swa_metadata.slot_mapping
++        if coords is None or coords.dim() != 2 or coords.shape[1] != 2 or coords.shape[0] < m_tokens:
++            return False
++        coords = coords[:m_tokens]
++        if coords.stride(0) != 2 or coords.stride(1) != 1:
++            if state is not None:
++                state["eligible"] = False
++            return False
++        cos2 = cos.reshape(m_tokens, 64)
++        sin2 = sin.reshape(m_tokens, 64)
++        if cos2.stride(1) != 1 or sin2.stride(1) != 1:
++            if state is not None:
++                state["eligible"] = False
++            return False
++        _dsv41_rope_scatter_kernel[(m_tokens,)](  # type: ignore[misc]
++            kv_normed, cos2, sin2, coords, cache,
++            kv_normed.stride(0), cos2.stride(0), cache.stride(0), cache.stride(1),
++            BLOCK=512, ROPE_OFF=448,
++        )
++        _ROPE_SCATTER_WARMED = True
++        if state is not None:
++            state["eligible"] = True
++            state["strides"] = (kv_normed.stride(0), cos2.stride(0), cache.stride(0), cache.stride(1))
++        return True
++    except Exception:  # noqa: BLE001
++        if state is not None:
++            state["eligible"] = False
++        return False
++
+ 
+ @eager_break_during_capture
+ def dsa_v41_forward(
+@@ -508,8 +645,19 @@
+         if hidden_states.shape[0] == 0:
+             return
+         cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
+-        kv = self._project_kv(attn, hidden_states, cos, sin)
+-        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
++        if not (
++            _V41_TRITON_ROPE_SCATTER
++            and _rope_scatter_swa(
++                attn,
++                metadata.swa,
++                attn.kv_norm(attn.wkv(hidden_states)).view(-1, attn.head_dim),
++                cos,
++                sin,
++                owner=self,
++            )
++        ):
++            kv = self._project_kv(attn, hidden_states, cos, sin)
++            AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
+         if self.role.is_kv_source:
+             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
+ 
+@@ -552,15 +700,28 @@
+                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+                 else:
+                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+-                kv = self._project_kv(attn, hidden_states, cos, sin)
++                kv_written = (
++                    start_swa_cache_write is None
++                    and _rope_scatter_swa(
++                        attn,
++                        local_metadata.swa,
++                        attn.kv_norm(attn.wkv(hidden_states)).view(-1, attn.head_dim),
++                        cos,
++                        sin,
++                        owner=self,
++                    )
++                )
++                kv = None if kv_written else self._project_kv(attn, hidden_states, cos, sin)
+             else:
+                 q = qr = None
++                kv_written = False
+                 kv = hidden_states.new_empty((0, attn.head_dim))
+             # Empty PCP ranks still participate in the same replicated-cache gather.
+-            if start_swa_cache_write is None:
+-                self._write_swa_cache(attn, local_metadata.swa, kv)
+-            else:
+-                finish_swa_cache_write = start_swa_cache_write(kv)
++            if not kv_written:
++                if start_swa_cache_write is None:
++                    self._write_swa_cache(attn, local_metadata.swa, kv)
++                else:
++                    finish_swa_cache_write = start_swa_cache_write(kv)
+         if finish_swa_cache_write is not None:
+             finish_swa_cache_write()
+         prepared_indexer = None
+@@ -701,12 +862,19 @@
+         main_stream.wait_event(kv_matmul_done)
+         with npu_stream_switch(aux_stream):
+             aux_stream.wait_event(part3_start)
+-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+-            self._apply_rotary(attn, kv, cos, sin)
+-            if start_swa_cache_write is not None:
+-                finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+-            elif not write_cache_on_main:
+-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
++            kv_normed = attn.kv_norm(kv).view(-1, attn.head_dim)
++            rope_scattered = (
++                start_swa_cache_write is None
++                and not write_cache_on_main
++                and _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=self)
++            )
++            if not rope_scattered:
++                kv = kv_normed.view(-1, 1, attn.head_dim)
++                self._apply_rotary(attn, kv, cos, sin)
++                if start_swa_cache_write is not None:
++                    finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
++                elif not write_cache_on_main:
++                    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+         main_stream.wait_stream(aux_stream)
+         if write_cache_on_main and start_swa_cache_write is None:

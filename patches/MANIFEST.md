@@ -23,6 +23,7 @@
 | `patches/0013-v41-int8-long-kv-pr23515.patch` | `L1 upstream-backport` | `vllm-ascend#23515` (OPEN, `f3db55e018`) | `backported-v0.35` | 上游 G64 INT8 长 KV 量化（`--kv-cache-dtype int8_swa_bf16`，`544 B/row`）+ `sparse_flash_mla_int8_kv` AscendC OPP 与 `torch_binding`；待 `#23515` 合入后退休 |
 | `patches/0014-v41-int8-long-kv-mooncake.patch` | `L2 upstreamable` | 关联 `#23515` | `local-v0.35` | 放行 `AscendStoreConnector` 外部 KV 池与 `#23515` 共存，并在 `infer_group_cache_families` 追加 `_int8g64` 后缀隔离 BF16 池键 |
 | `patches/0015-pr28032-hcpre-gmm-decode-opt.patch` | `L1 upstream-backport` | `vllm-ascend#28032` (OPEN) | `backported-v0.35` | 纯 AscendC 核优化 decode `HcPre`（L0A/L0B 宽 `tileK`）与 `A8W4 GMM`（单 slice 提前准备），与 `0013` 合并进自定义 OPP 并前置加载；待 `#28032` 合入上游后退休 |
+| `patches/0016-v41-triton-rope-scatter.patch` | `L2 upstreamable` | — | `local-v0.35` | `M≤32` 门控 Triton 融合 `interleave partial-RoPE + BF16 SWA Paged KV Scatter`（兼容 `INT8_LONG_KV=1`，`NPUGraph` 零回退；L3 实测 `8K c=1 23.39→22.89 ms (-2.14%)`，高精度/并发/Prefill 无损） |
 | `patches/1001-mm-encoder-data-parallel.patch` | `L3 local-only` | — | `rebased-v0.35` | 多模态 encoder 数据并行开关 |
 | `vllm-ttft-cpu-opt.patch` | `L2 upstreamable` | `vllm#75774` (OPEN) | `slimmed-v0.35` | `detokenizer.py` hunk 随上游 `#67153` 退休；保留 `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
 | `vllm.patch` | `L3 local-only` | — | `rebased-v0.35` | `deepseek_v41_encoding.py` 控制 token 零宽空格逃逸与空 developer content 保护 |
