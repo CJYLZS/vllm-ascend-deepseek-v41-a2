@@ -162,29 +162,17 @@ __aicore__ inline void normalize(GM_ADDR X,GM_ADDR Y,GM_ADDR GAMMA,GM_ADDR STATS
 // ---- Stage 2 tiled variants (M>6). Bodies mirror the M<=6 fast path exactly;
 // only index mapping differs: GM outputs use t_global, tile tmp uses t_local.
 
-__aicore__ inline void post_collapse_tile(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADDR POST,
-    GM_ADDR COMB,GM_ADDR NEXT,GM_ADDR Y,GM_ADDR TMP,float eps,int tg,int tl,int lane) {
-    // Sequential reuse of UB on this core: drain prior call's MTE3 stores
-    // (they read dst/newr/yb UB) before overwriting UB below. Var3: only
-    // MTE3->MTE2 ordering is needed; the MTE2_V fence below transitively
-    // orders the following V writes after the drained stores.
-    fence<HardEvent::MTE3_MTE2>();
+template<int BANK>
+__aicore__ inline void pc_issue_in(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADDR POST,GM_ADDR COMB,
+    int tg,int lane) {
     constexpr int S = 5;
     constexpr int D = H/S;
-    const uint32_t xo = tg*H + lane*D, ro = tg*4*H + lane*D, rol = tl*4*H + lane*D;
-    const BinaryRepeatParams bc{1,1,0,8,8,0};
+    constexpr uint32_t BASE = BANK * 98304u;
+    constexpr event_t EV = (BANK == 0) ? EVENT_ID0 : EVENT_ID1;
+    const uint32_t xo = tg*H + lane*D, ro = tg*4*H + lane*D;
     const DataCopyParams rows{4, D/16, (H-D)/16, 0};
-    const DataCopyParams rows_out{4, D/16, 0, (H-D)/16};
-    auto coeff = ub<float>(0,32);
-    auto scale = ub<float>(256,256);
-    auto raw = ub<B>(2048, 6*D);
-    auto xf = ub<float>(16384, 6*D);
-    auto dst = ub<float>(40960, 4*D);
-    auto p = ub<float>(57344, 4*D);
-    auto newr = ub<B>(73728,4*D);
-    auto yf = ub<float>(81920,D);
-    auto yb = ub<B>(86016,D);
-
+    auto coeff = ub<float>(BASE + 0, 32);
+    auto raw = ub<B>(BASE + 2048, 6*D);
     DataCopyPad(coeff, gm<float>(PRE)[tg*4], DataCopyExtParams{1,16,0,0,0},
                 DataCopyPadExtParams<float>{false,0,0,0.f});
     DataCopyPad(coeff[8], gm<float>(POST)[tg*4], DataCopyExtParams{1,16,0,0,0},
@@ -192,7 +180,29 @@ __aicore__ inline void post_collapse_tile(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADD
     DataCopy(coeff[16],gm<float>(COMB)[tg*16],16);
     DataCopy(raw,gm<B>(X)[xo],D);
     DataCopy(raw[D],gm<B>(R)[ro],rows);
-    fence<HardEvent::MTE2_V>();
+    SetFlag<HardEvent::MTE2_V>(EV);
+}
+
+template<int BANK>
+__aicore__ inline void pc_compute_out(GM_ADDR NEXT,GM_ADDR Y,GM_ADDR TMP,int tg,int tl,int lane) {
+    constexpr int S = 5;
+    constexpr int D = H/S;
+    constexpr uint32_t BASE = BANK * 98304u;
+    constexpr event_t EV = (BANK == 0) ? EVENT_ID0 : EVENT_ID1;
+    const uint32_t xo = tg*H + lane*D, ro = tg*4*H + lane*D, rol = tl*4*H + lane*D;
+    const BinaryRepeatParams bc{1,1,0,8,8,0};
+    const DataCopyParams rows_out{4, D/16, 0, (H-D)/16};
+    auto coeff = ub<float>(BASE + 0, 32);
+    auto scale = ub<float>(BASE + 256, 256);
+    auto raw = ub<B>(BASE + 2048, 6*D);
+    auto xf = ub<float>(BASE + 16384, 6*D);
+    auto dst = ub<float>(BASE + 40960, 4*D);
+    auto p = ub<float>(BASE + 57344, 4*D);
+    auto newr = ub<B>(BASE + 73728, 4*D);
+    auto yf = ub<float>(BASE + 81920, D);
+    auto yb = ub<B>(BASE + 86016, D);
+
+    WaitFlag<HardEvent::MTE2_V>(EV);
     Brcb(scale,coeff,4,{1,8});
     Cast(xf,raw,RoundMode::CAST_NONE,5*D);
     vbar();
@@ -209,12 +219,14 @@ __aicore__ inline void post_collapse_tile(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADD
         vbar();
     }
     Cast(newr,dst,RoundMode::CAST_RINT,4*D);
-    fence<HardEvent::V_MTE3>();
+    SetFlag<HardEvent::V_MTE3>(EV);
+    WaitFlag<HardEvent::V_MTE3>(EV);
     DataCopy(gm<B>(NEXT)[ro],newr,rows_out);
     vbar();
     Cast(dst,newr,RoundMode::CAST_NONE,4*D);
     vbar();
-    fence<HardEvent::V_MTE3>();
+    SetFlag<HardEvent::V_MTE3>(EV);
+    WaitFlag<HardEvent::V_MTE3>(EV);
     DataCopy(gm<float>(TMP)[rol],dst,DataCopyParams{4,D/8,0,(H-D)/8});
     Mul(yf,dst,scale,64,D/64,bc);
     #pragma unroll
@@ -224,8 +236,51 @@ __aicore__ inline void post_collapse_tile(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADD
     }
     vbar();
     Cast(yb,yf,RoundMode::CAST_RINT,D);
-    fence<HardEvent::V_MTE3>();
+    SetFlag<HardEvent::V_MTE3>(EV);
+    WaitFlag<HardEvent::V_MTE3>(EV);
     DataCopy(gm<B>(Y)[xo],yb,D);
+    SetFlag<HardEvent::MTE3_MTE2>(EV);
+}
+
+__aicore__ inline void run_post_collapse_tiled(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADDR POST,
+    GM_ADDR COMB,GM_ADDR NEXT,GM_ADDR Y,GM_ADDR TMP,int t_base,int tc,int id) {
+    const int total = 5 * tc;
+    if (id >= total) return;
+    const int cnt = (total - 1 - id) / 40 + 1;
+    // Drain prior normalize/finish MTE3 reads from UB before Bank 0/1 MTE2 overwrites them.
+    fence<HardEvent::MTE3_MTE2>();
+    // Prologue: issue item 0 into bank 0
+    {
+        const int it0 = id;
+        pc_issue_in<0>(X,R,PRE,POST,COMB,t_base + it0/5,it0%5);
+    }
+    bool pending0 = false, pending1 = false;
+    for (int k = 0; k < cnt; ++k) {
+        const int it = id + k * 40;
+        const int tl = it / 5, tg = t_base + tl, lane = it % 5;
+        const int bank = k & 1;
+        // Prefetch next item into opposite bank before waiting on current bank
+        if (k + 1 < cnt) {
+            const int nit = it + 40;
+            const int ntg = t_base + nit / 5, nlane = nit % 5;
+            if (bank == 0) {
+                if (pending1) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1); pending1 = false; }
+                pc_issue_in<1>(X,R,PRE,POST,COMB,ntg,nlane);
+            } else {
+                if (pending0) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0); pending0 = false; }
+                pc_issue_in<0>(X,R,PRE,POST,COMB,ntg,nlane);
+            }
+        }
+        if (bank == 0) {
+            pc_compute_out<0>(NEXT,Y,TMP,tg,tl,lane);
+            pending0 = true;
+        } else {
+            pc_compute_out<1>(NEXT,Y,TMP,tg,tl,lane);
+            pending1 = true;
+        }
+    }
+    if (pending0) WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    if (pending1) WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
 __aicore__ inline void finish_tile(GM_ADDR TMP,GM_ADDR SQ,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE,
@@ -347,6 +402,8 @@ __aicore__ inline void finish_tile_merged(GM_ADDR TMP,GM_ADDR SQ,GM_ADDR PRE,GM_
     auto base=ub<float>(6144,24);
     auto rm=ub<float>(6400,256);
     auto m=ub<float>(8192,32);
+    auto m_pre=ub<float>(9600,32);
+    auto m_post=ub<float>(9856,32);
     auto a=ub<float>(8448,128);
     auto ind=ub<uint32_t>(9216,32);
     auto ind_pre=ub<uint32_t>(9344,8);
@@ -359,10 +416,6 @@ __aicore__ inline void finish_tile_merged(GM_ADDR TMP,GM_ADDR SQ,GM_ADDR PRE,GM_
     #pragma unroll
     for(int i=1;i<20;++i) {
         Add(z,z,z[i*32],32);
-        vbar();
-    }
-    #pragma unroll
-    for(int i=1;i<20;++i) {
         Add(sqv,sqv,sqv[i*32],32);
         vbar();
     }
@@ -380,35 +433,33 @@ __aicore__ inline void finish_tile_merged(GM_ADDR TMP,GM_ADDR SQ,GM_ADDR PRE,GM_
     Mul(z,z,rm,8); vbar();
     Mul(z,z,rm[128],8); vbar();
     Add(z,z,base,8); vbar();
-    Gather(m,z,ind_pre,static_cast<uint32_t>(0),8); vbar();
-    Muls(m,m,-1.f,8); vbar();
-    Exp(m,m,8); vbar();
-    Adds(m,m,1.f,8); vbar();
-    Div(m,rm[64],m,8); vbar();
-    Adds(m,m,he,8);
+    Gather(m_pre,z,ind_pre,static_cast<uint32_t>(0),8); vbar();
+    Muls(m_pre,m_pre,-1.f,8); vbar();
+    Exp(m_pre,m_pre,8); vbar();
+    Adds(m_pre,m_pre,1.f,8); vbar();
+    Div(m_pre,rm[64],m_pre,8); vbar();
+    Adds(m_pre,m_pre,he,8);
     fence<HardEvent::V_MTE3>();
-    DataCopyPad(gm<float>(PRE)[tg*4],m,DataCopyExtParams{1,16,0,0,0});
+    DataCopyPad(gm<float>(PRE)[tg*4],m_pre,DataCopyExtParams{1,16,0,0,0});
     // POST (was task 2): restore z[0..8], transform in place (Gather reads
     // untransformed z[16],z[20],z[24],z[28], still intact at this point).
     Muls(z,pbuf,1.f,8); vbar();
     Mul(z,z,rm,8); vbar();
     Mul(z,z,rm[136],8); vbar();
     Add(z,z,base,8); vbar();
-    fence<HardEvent::MTE3_V>();
-    Gather(m,z,ind_post,static_cast<uint32_t>(0),8); vbar();
-    Muls(m,m,-1.f,8); vbar();
-    Exp(m,m,8); vbar();
-    Adds(m,m,1.f,8); vbar();
-    Div(m,rm[64],m,8); vbar();
-    Muls(m,m,2.f,8);
+    Gather(m_post,z,ind_post,static_cast<uint32_t>(0),8); vbar();
+    Muls(m_post,m_post,-1.f,8); vbar();
+    Exp(m_post,m_post,8); vbar();
+    Adds(m_post,m_post,1.f,8); vbar();
+    Div(m_post,rm[64],m_post,8); vbar();
+    Muls(m_post,m_post,2.f,8);
     fence<HardEvent::V_MTE3>();
-    DataCopyPad(gm<float>(POST)[tg*4],m,DataCopyExtParams{1,16,0,0,0});
+    DataCopyPad(gm<float>(POST)[tg*4],m_post,DataCopyExtParams{1,16,0,0,0});
     // COMB (was task 0) last: it only reads/writes z[8..], so the POST
     // transform of z[0..8] above cannot affect it.
     Mul(z[8],z[8],rm,16,1,bc); vbar();
     Mul(z[8],z[8],rm[144],16,1,bc); vbar();
     Add(z[8],z[8],base[8],16); vbar();
-    fence<HardEvent::MTE3_V>();
     Gather(m,z[8],ind,static_cast<uint32_t>(0),32); vbar();
     WholeReduceMax(a,m,4,4,1,1,1,ReduceOrder::ORDER_ONLY_VALUE); vbar();
     Brcb(a[32],a,1,{1,8}); vbar();
