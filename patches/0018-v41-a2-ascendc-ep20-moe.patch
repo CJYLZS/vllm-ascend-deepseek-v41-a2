@@ -1,15 +1,15 @@
 diff --git a/vllm_ascend/quantization/methods/w4a8/w4a8.py b/vllm_ascend/quantization/methods/w4a8/w4a8.py
-index 526005ce5..5bcb63edb 100644
+index 526005c..d64a8da 100644
 --- a/vllm_ascend/quantization/methods/w4a8/w4a8.py
 +++ b/vllm_ascend/quantization/methods/w4a8/w4a8.py
-@@ -744,3 +744,255 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
+@@ -744,3 +744,266 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
          layer.weight_scale.data = layer.weight_scale_fp32.view(torch.int32).to(torch.int64)
          layer.weight_offset.data = layer.weight_offset.data.flatten()
          layer.scale_bias.data = layer.scale_bias.data.sum(dim=1).contiguous()
 +
 +
 +# ===========================================================================
-+# 0018 (R2 ep20): EP8 W4A8 NZ routed experts (ep20, 20-block grid, 910B3).
++# 0018 (R2/R4 ep20_mid): EP8 W4A8 NZ routed experts (1<=T<=48, 20-block grid, 910B3).
 +# Adapted from ref runner/ep8910.py (AllGatherCommImpl path, v0.35.0rc1) with
 +# fixed grid-20 plans proven bitwise in R2 #2A L1. Env-gated by
 +# DSV41_OPT_EP8_MOE=1; with the env off this block is inert and apply() is
@@ -23,6 +23,10 @@ index 526005ce5..5bcb63edb 100644
 +
 +_EP20_ENABLED = _ep20_os.environ.get("DSV41_OPT_EP8_MOE") == "1"
 +_EP20_MODES = {48: (6, 6, 128, 512, 0, 4, 4), 16: (5, 3, 256, 256, 2, 2, 5)}
++try:
++    _EP20_MAX_T = int(_ep20_os.environ.get("DSV41_OPT_EP8_MAX_T", "48"))
++except ValueError:
++    _EP20_MAX_T = 48
 +_EP20_NOTES: set = set()
 +_EP20_VALIDATED: dict = {}
 +_EP20_DISABLED = False
@@ -106,19 +110,24 @@ index 526005ce5..5bcb63edb 100644
 +        raise RuntimeError("EP8 needs contiguous expert IDs without redundancy or rebalancing")
 +    gen = torch.Generator(device=w.device).manual_seed(6100 + len(_EP20_VALIDATED))
 +    ctx = _NS(layer=layer, group_list_type=1)
-+    for scenario in ("all", "mixed", "empty"):
-+        pos = torch.arange(t * k, dtype=torch.int32, device=w.device).view(t, k)
++    _val_pairs = [(t, s) for s in ("all", "mixed", "empty")]
++    if e == 48 and _EP20_MAX_T >= 24:
++        _val_pairs.append((24, "mixed"))
++    if e == 48 and _EP20_MAX_T >= 96:
++        _val_pairs.append((96, "mixed"))
++    for _vt, scenario in _val_pairs:
++        pos = torch.arange(_vt * k, dtype=torch.int32, device=w.device).view(_vt, k)
 +        if scenario == "all":
 +            ids = first + (pos * (e - 1)) % e
 +        elif scenario == "mixed":
 +            ids = torch.where(pos % k == 0, pos % 2 + first, (pos + first + e) % (8 * e))
 +        else:
 +            ids = (first + e + pos) % (8 * e)
-+        x = torch.randn(t, 5120, generator=gen, device=w.device, dtype=torch.float32).bfloat16()
-+        p = torch.rand(t, k, generator=gen, device=w.device, dtype=torch.float32)
++        x = torch.randn(_vt, 5120, generator=gen, device=w.device, dtype=torch.float32).bfloat16()
++        p = torch.rand(_vt, k, generator=gen, device=w.device, dtype=torch.float32)
 +        p = p / p.sum(1, keepdim=True)
 +        q, idx, ctx.group_list, sx = torch_npu.npu_moe_init_routing_v2(
-+            x, ids, active_num=t * k, expert_num=e * 8, expert_tokens_num_type=1,
++            x, ids, active_num=_vt * k, expert_num=e * 8, expert_tokens_num_type=1,
 +            expert_tokens_num_flag=True, active_expert_range=[first, first + e], quant_mode=1)
 +        mid, sm = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
 +            x=q, weight=[w], weight_scale=[layer.w13_weight_scale], x_scale=sx,
@@ -129,12 +138,13 @@ index 526005ce5..5bcb63edb 100644
 +        ref = torch_npu.npu_moe_token_unpermute(raw, idx.abs(), probs=probs.bfloat16())
 +        y = _ep20_run(layer, x, ids, p.contiguous(), e, rank, lambda: None)[0]
 +        if not torch.isfinite(ref).all().item() or not torch.equal(y.cpu(), ref.cpu()):
-+            raise RuntimeError(f"EP8 W4A8 local validation failed on rank {rank}, E={e}, {scenario}")
++            raise RuntimeError(f"EP8 W4A8 local validation failed on rank {rank}, E={e}, T={_vt}, {scenario}")
 +
 +
 +def _ep20_eligible(layer, comm, x, ids, weights, e, rank, pointer):
 +    """Sequential version of ep8910._eligible returning (ok, reason)."""
 +    t, top = _EP20_MODES[e][:2]
++    max_t = _EP20_MAX_T if e == 48 else min(_EP20_MAX_T, 48)
 +    cfg = layer.moe_config
 +    owner = getattr(layer, "ascend_expert_map", None)
 +    checks = [
@@ -151,18 +161,19 @@ index 526005ce5..5bcb63edb 100644
 +        ("router_on_input", not layer.apply_router_weight_on_input),
 +        ("pertoken_scale", layer.ascend_pertoken_scale is None),
 +        ("mc2_mask", layer.ascend_mc2_mask is None),
-+        ("x_shape", tuple(x.shape) == (t, 5120) and x.dtype == torch.bfloat16
++        ("x_shape", isinstance(x, torch.Tensor) and x.ndim == 2 and 1 <= int(x.shape[0]) <= max_t
++         and int(x.shape[1]) == 5120 and x.dtype == torch.bfloat16
 +         and x.is_contiguous() and x.device == layer.w13_weight.device and x.data_ptr() % 32 == 0),
 +        ("ids_weights", ids is not None and weights is not None
-+         and tuple(ids.shape) == (t, top) and tuple(weights.shape) == (t, top)
++         and tuple(ids.shape) == (int(x.shape[0]), top) and tuple(weights.shape) == (int(x.shape[0]), top)
 +         and ids.dtype in (torch.int32, torch.int64)
 +         and weights.dtype in (torch.bfloat16, torch.float32)
 +         and x.device == ids.device == weights.device),
 +    ]
 +    for name, ok in checks:
 +        if not ok:
-+            if name == "x_shape" and isinstance(x, torch.Tensor) and x.dim() >= 1 and int(x.shape[0]) > t:
-+                return False, f"M{int(x.shape[0])}>T{t}"
++            if name == "x_shape" and isinstance(x, torch.Tensor) and x.dim() >= 1 and int(x.shape[0]) > max_t:
++                return False, f"M{int(x.shape[0])}>T{max_t}"
 +            return False, name
 +    return True, ""
 +

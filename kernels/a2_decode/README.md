@@ -1,8 +1,8 @@
-# A2 decode kernels (Round-2 validated bundle)
+# A2 decode kernels (Round-2/3/4 validated bundle)
 
-AscendC sources for the L1+L2+L3-validated Round-2 decode optimizations on
+AscendC sources for the L1+L2+L3-validated Round-2/3/4 decode optimizations on
 Ascend 910B3 (A2, `dav-2201`), packaged from the opbench bring-up
-(`/mnt/nfs/services/npu/_common/opbench/{mhc_a2,ep8_a2,qkv_a2}`). Only the
+(`/mnt/nfs/services/npu/_common/opbench/{mhc_a2,ep8_a2,qkv_a2,results/r4_p0_w8a8_nz}`).  Only the
 build-required sources are vendored here, verbatim (no kernel-source edits);
 benchmark/debug scripts, results and prebuilt `.so` files are **not** in git —
 `start-server.sh` builds them on first use and caches them under
@@ -12,8 +12,9 @@ benchmark/debug scripts, results and prebuilt `.so` files are **not** in git —
 | Dir | Kernel | Gate env (container) | Output `.so` |
 | --- | --- | --- | --- |
 | `mhc_a2/` | fused `HcPost+HcPre` (mode 204), `prepare.py` slices `mhc910.asc` into `basic.h`/`stages.h` | `DSV41_OPT_MHC=1`, `DSV41_OPT_MHC_MAX_M=96` | `mhc_a2/mhc_a2.so` (+ `libmhc_a2_kernel.so`) |
-| `ep8_a2/` | EP8 W4A8 NZ-direct MoE, 20-block grid ("ep20"); `ep8gen.py --cores 20` generates `tpbuild/ep20_*.asc` from `moe/` | `DSV41_OPT_EP8_MOE=1` | `ep8_a2/ep20_op.so` (+ `libep20.so`) |
+| `ep8_a2/` | EP8 W4A8 NZ-direct MoE, 20-block grid ("ep20_mid", runtime `1<=T<=48`); `ep8gen.py --cores 20` generates `tpbuild/ep20_*.asc` from `moe/` | `DSV41_OPT_EP8_MOE=1`, `DSV41_OPT_EP8_MAX_T=48` | `ep8_a2/ep20_op.so` (+ `libep20.so`) |
 | `qkv_a2/qkv/` | fused Q_B W8A8 quant-matmul + partial RoPE ("qb8", mode 6) | `DSV41_OPT_QB8=1`, `DSV41_OPT_QB8_MODE=6` | `qkv_a2/qkv910.so` (+ `libqkv910_kernel.so`) |
+| `w8a8_nz/` | native `FRACTAL_NZ` (`zN`) zero-HBM W8A8 linear (`-DLX_KCHUNK=1024`, `run_bf16` + `run_i32`) | `DSV41_OPT_W8A8_NZ=1` | `w8a8_nz/lx_w8a8_nz.so` (+ `liblx_w8a8_nz_kernel.so`) |
 
 `wo8` (`qkv/wo8_binding.cpp`, `probes/w4a8/wogen.py`, `attention/`) is
 intentionally excluded: qb8 mode 6 does not use it.
@@ -25,13 +26,13 @@ Inside the `v0.35.0rc1` image, with the vllm-ascend tree mounted at
 
 ```bash
 bash kernels/a2_decode/build.sh /workspace/a2_decode_kernels_out
-# A2_ONLY=mhc|ep20|qb8 bash kernels/a2_decode/build.sh <out>   # single kernel
+# A2_ONLY=mhc|ep20|qb8|w8a8_nz bash kernels/a2_decode/build.sh <out>   # single kernel
 ```
 
 `start-server.sh` does this automatically when `A2_ASCENDC_KERNELS=1`
 (default) and the cached `.build-hash` mismatches the source hash.
 
-Runtime `.so` lookup (patches 0017–0019): explicit `DSV41_OPT_{MHC,EP8,QB8}_SO`
+Runtime `.so` lookup (patches 0017–0020): explicit `DSV41_OPT_{MHC,EP8,QB8,W8A8_NZ}_SO`
 override, else `/workspace/a2_decode_kernels/<subdir>/<file>.so`, else the
 legacy `/workspace/<kernel>_build/<file>.so` opbench mount. Missing `.so`
 falls back cleanly to the native vllm-ascend ops.

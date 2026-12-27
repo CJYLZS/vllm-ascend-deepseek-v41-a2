@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Build the validated Round-2 A2 (Ascend 910B3, dav-2201) decode kernels:
 #   mhc_a2  fused HcPost+HcPre (mode 204)          -> mhc_a2/{libmhc_a2_kernel,mhc_a2}.so
-#   ep8_a2  EP8 W4A8 MoE, 20-block grid ("ep20")   -> ep8_a2/{libep20,ep20_op}.so
+#   ep8_a2  EP8 W4A8 MoE, 20-block grid ("ep20", T<=48) -> ep8_a2/{libep20,ep20_op}.so
 #   qkv_a2  Q_B W8A8 + partial RoPE ("qb8", mode 6) -> qkv_a2/{libqkv910_kernel,qkv910}.so
+#   w8a8_nz native FRACTAL_NZ zero-HBM W8A8 linear  -> w8a8_nz/{liblx_w8a8_nz_kernel,lx_w8a8_nz}.so
 #
 # Runs INSIDE the v0.35.0rc1 image (quay.nju.edu.cn/ascend/vllm-ascend:v0.35.0rc1);
 # start-server.sh invokes it in a one-shot container and caches the outputs
 # under $SRC_DIR/a2_decode_kernels/ (sha256 stamp in .build-hash).
 #
 # Usage: bash build.sh [OUT_DIR]     (default /workspace/a2_decode_kernels_out)
-#   OUT_DIR/mhc_a2, OUT_DIR/ep8_a2, OUT_DIR/qkv_a2 receive the .so files.
-#   A2_ONLY=mhc|ep20|qb8 limits the build to one kernel (debug/smoke).
+#   OUT_DIR/{mhc_a2,ep8_a2,qkv_a2,w8a8_nz} receive the .so files.
+#   A2_ONLY=mhc|ep20|qb8|w8a8_nz limits the build to one kernel (debug/smoke).
 #   HC=<dir> overrides hc_pre header dir (default below).
 #
 # Prerequisite: the patched (or image) vllm-ascend tree mounted at
@@ -24,7 +25,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-/workspace/a2_decode_kernels_out}"
 ARCH="${A2_ARCH:-dav-2201}"
 ONLY="${A2_ONLY:-all}"
-mkdir -p "$OUT/mhc_a2" "$OUT/ep8_a2" "$OUT/qkv_a2"
+mkdir -p "$OUT/mhc_a2" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz"
 
 WORK="$(mktemp -d /tmp/a2_decode_build.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -119,12 +120,27 @@ build_qb8() {
   echo "[build] OK qb8 -> $o/qkv910.so"
 }
 
+build_w8a8_nz() {
+  local w="$SRC/w8a8_nz" o="$OUT/w8a8_nz"
+  echo "[build] bisheng w8a8_nz kernel (dav-2201, -DLX_KCHUNK=1024)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared -DLX_KCHUNK=1024 \
+    -I"$ASC_INC" -I"$ASCEND_HOME_PATH/include" \
+    "$w/lx_w8a8_nz.asc" \
+    -o "$o/liblx_w8a8_nz_kernel.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  echo "[build] g++ w8a8_nz binding -> lx_w8a8_nz.so"
+  g++ -fPIC -O2 -std=c++20 -c "$w/binding.cpp" -o "$WORK/lx_w8a8_nz_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/lx_w8a8_nz.so" "$WORK/lx_w8a8_nz_binding.o" -L"$o" -llx_w8a8_nz_kernel \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK w8a8_nz -> $o/lx_w8a8_nz.so"
+}
+
 case "$ONLY" in
-  all)  build_mhc; build_ep20; build_qb8 ;;
-  mhc)  build_mhc ;;
-  ep20) build_ep20 ;;
-  qb8)  build_qb8 ;;
-  *) echo "FATAL: A2_ONLY=$ONLY (应为 all|mhc|ep20|qb8)" >&2; exit 2 ;;
+  all)     build_mhc; build_ep20; build_qb8; build_w8a8_nz ;;
+  mhc)     build_mhc ;;
+  ep20)    build_ep20 ;;
+  qb8)     build_qb8 ;;
+  w8a8_nz) build_w8a8_nz ;;
+  *) echo "FATAL: A2_ONLY=$ONLY (应为 all|mhc|ep20|qb8|w8a8_nz)" >&2; exit 2 ;;
 esac
 
 echo "[build] ALL OK (only=$ONLY arch=$ARCH)"

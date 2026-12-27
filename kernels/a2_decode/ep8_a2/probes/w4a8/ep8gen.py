@@ -32,17 +32,17 @@ def dispatch():
     # expert IDs must both sort after all local IDs.
     text = text[:text.index('template<int T, int K>\n__aicore__ inline void combine_impl')]
     text += '''}
-template<int T, int K>
+template<int K>
 __global__ __aicore__ void lx_ep8_dispatch(
     GM_ADDR x, GM_ADDR ids, GM_ADDR q, GM_ADDR idx, GM_ADDR info, GM_ADDR scales,
-    uint32_t first, uint32_t e) {
+    uint32_t T, uint32_t first, uint32_t e) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    dispatch_impl<T, K, true>(x, ids, q, idx, info, scales, first, e);
+    dispatch_impl<K, true>(x, ids, q, idx, info, scales, T, first, e);
 }
 extern "C" void ep8_dispatch(void* s, uint8_t* x, uint8_t* ids, uint8_t* q, uint8_t* idx,
-                              uint8_t* info, uint8_t* sx, uint32_t first, uint32_t e) {
-    if (e==48) lx_ep8_dispatch<6,6><<<36,nullptr,s>>>(x,ids,q,idx,info,sx,first,e);
-    else       lx_ep8_dispatch<5,3><<<15,nullptr,s>>>(x,ids,q,idx,info,sx,first,e);
+                              uint8_t* info, uint8_t* sx, uint32_t T, uint32_t first, uint32_t e) {
+    if (e==48) lx_ep8_dispatch<6><<<T*6,nullptr,s>>>(x,ids,q,idx,info,sx,T,first,e);
+    else       lx_ep8_dispatch<3><<<T*3,nullptr,s>>>(x,ids,q,idx,info,sx,T,first,e);
 }
 '''
     return text
