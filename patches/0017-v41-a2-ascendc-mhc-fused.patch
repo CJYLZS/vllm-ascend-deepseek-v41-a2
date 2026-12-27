@@ -1,0 +1,138 @@
+diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
+index d186ddee0..86d092a87 100644
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -1176,6 +1176,104 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
+     return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
+ 
+ 
++
++# --- 0017 (R2 mhc_a2): fused AscendC HcPost+HcPre, mode 204 (DSV41_OPT_MHC=1,
++# DSV41_OPT_MHC_MAX_M=96). .so searched at
++# /workspace/a2_decode_kernels/mhc_a2/mhc_a2.so (DSV41_OPT_MHC_SO override,
++# legacy /workspace/mhc_a2_build fallback). Missing .so or M>gate falls
++# back to the vendor hc_post/hc_pre chain (fail-safe).
++_MHC_OPT_STATE = {"loaded": False, "failed": False, "fused": 0, "markers": set()}
++
++
++def _mhc_marker(msg):
++    if msg in _MHC_OPT_STATE["markers"]:
++        return
++    _MHC_OPT_STATE["markers"].add(msg)
++    try:
++        with open("/workspace/logs/dsv41_opt_markers.log", "a", encoding="utf-8") as fh:
++            fh.write(msg + "\n")
++    except OSError:
++        pass
++    print(msg, flush=True)
++
++
++def _mhc_opt_enabled():
++    return os.environ.get("DSV41_OPT_MHC", "0") == "1"
++
++
++def _mhc_max_m():
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_MAX_M", "96"))
++    except ValueError:
++        return 96
++
++
++def _mhc_so_candidates():
++    cands = []
++    env_so = os.environ.get("DSV41_OPT_MHC_SO")
++    if env_so:
++        cands.append(env_so)
++    cands.append("/workspace/a2_decode_kernels/mhc_a2/mhc_a2.so")
++    cands.append("/workspace/mhc_a2_build/mhc_a2.so")
++    return cands
++
++
++def _mhc_ensure_loaded():
++    st = _MHC_OPT_STATE
++    if st["loaded"] or st["failed"]:
++        return st["loaded"]
++    last_exc = None
++    for cand in _mhc_so_candidates():
++        try:
++            torch.ops.load_library(cand)
++            st["loaded"] = True
++            break
++        except Exception as exc:  # noqa: BLE001
++            last_exc = exc
++    if not st["loaded"]:
++        st["failed"] = True
++        _mhc_marker(f"mhc_fallback:load_failed:{type(last_exc).__name__}")
++    return st["loaded"]
++
++
++def _mhc_handles(layer, x, residual, mixes, projection, scale, base, norm):
++    if not _mhc_opt_enabled():
++        return False
++    n = x.shape[0] if x.ndim == 2 else -1
++    if n > _mhc_max_m():
++        _mhc_marker(f"mhc_fallback_max_m M={n} gate={_mhc_max_m()}")
++        return False
++    h = layer.hidden_size
++    if not (x.device.type == "npu" and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
++        return False
++    if x.ndim != 2 or x.shape[1] != h or residual.shape != (n, 4, h):
++        return False
++    if layer.hc_mult != 4 or layer.hc_sinkhorn_iters != 20:
++        return False
++    if layer._supports_deepgemm_mega_mhc(x, residual, norm):
++        return False
++    args = (x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base, norm.weight)
++    return all(t.is_contiguous() for t in args)
++
++
++def _mhc_fused(layer, x, residual, mixes, projection, scale, base, norm):
++    if not _mhc_ensure_loaded():
++        return None
++    out = torch.ops.lxr_mhc910_exact.forward(
++        x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
++        norm.weight, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++    st = _MHC_OPT_STATE
++    st["fused"] += 1
++    if st["fused"] == 1:
++        _mhc_marker(f"mhc_fused_applied M={x.shape[0]}")
++    if st["fused"] == 85:
++        _mhc_marker("mhc_boundaries_per_step>=85")
++    if st["fused"] == 170:
++        _mhc_marker("mhc_boundaries_2steps>=170")
++    nr, y, post, comb, pre = out[:5]
++    return nr, y, MHCMixes(pre=pre, post=post, comb=comb)
++
++
+ class DeepseekV41DecoderLayer(nn.Module):
+     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
+ 
+@@ -1325,6 +1423,12 @@ class DeepseekV41DecoderLayer(nn.Module):
+ 
+     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
+         norm = self.post_attention_layernorm
++        if _mhc_handles(self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm):
++            fused = _mhc_fused(self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm)
++            if fused is not None:
++                r2, y2, mixes2 = fused
++                y2 = self.mlp(y2, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
++                return r2, y2, mixes2
+         if self._supports_deepgemm_mega_mhc(x, residual, norm):
+             args = self._mega_mhc_args(
+                 x,
+@@ -1365,7 +1469,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
+         norm = self.input_layernorm
+         # Engram must update the materialized residual before attention.
+-        if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
++        if self.engram is not None:
++            return None
++        if _mhc_handles(self, x, residual, ffn_mixes, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, norm):
++            fused = _mhc_fused(self, x, residual, ffn_mixes, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, norm)
++            if fused is not None:
++                r2, y2, mixes2 = fused
++                return r2, (y2, mixes2)
++        if not self._supports_deepgemm_mega_mhc(x, residual, norm):
+             return None
+         args = self._mega_mhc_args(
+             x,

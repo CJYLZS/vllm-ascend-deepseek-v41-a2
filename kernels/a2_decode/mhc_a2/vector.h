@@ -1,0 +1,307 @@
+#pragma once
+#include "stages.h"
+namespace {
+__aicore__ inline void prepare_mixer(GM_ADDR SCALE,GM_ADDR BASE,int task) {
+    auto base=ub<float>(6144,24);
+    auto scale=ub<float>(6272,8);
+    auto rm=ub<float>(6400,256);
+    auto ind=ub<uint32_t>(9216,32);
+    DataCopy(base,gm<float>(BASE),24);
+    DataCopyPad(scale,gm<float>(SCALE),DataCopyExtParams{1,12,0,0,0},
+                DataCopyPadExtParams<float>{false,0,0,0.f});
+    if(task==0) {
+        #pragma unroll
+        for(int i=0;i<32;++i) ind.SetValue(i,4*((i/8)*4+i%4));
+    } else {
+        #pragma unroll
+        for(int i=0;i<8;++i) ind.SetValue(i,4*((task-1)*4+i%4));
+    }
+    fence<HardEvent::S_V>();
+    fence<HardEvent::MTE2_V>();
+    Brcb(rm[128],scale,1,{1,8});
+    Duplicate(rm[64],1.0f,32);
+    vbar();
+}
+__aicore__ inline void prepare_gamma(GM_ADDR gamma) {
+    auto gb=ub<B>(12288,H);
+    auto gf=ub<float>(49152,H);
+    DataCopy(gb,gm<B>(gamma),H);
+    fence<HardEvent::MTE2_V>();
+    Cast(gf,gb,RoundMode::CAST_NONE,H);
+}
+__aicore__ inline void finish(GM_ADDR TMP,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE,
+    GM_ADDR POST,GM_ADDR COMB,int n,float ne,float he,int iters,int id,bool split,bool specialize=false,bool prefetched=false) {
+    int t=id%n, task=id/n;
+    auto z=ub<float>(0,20*32);
+    auto base=ub<float>(6144,24);
+    auto scale=ub<float>(6272,8);
+    auto rm=ub<float>(6400,256);
+    auto m=ub<float>(8192,32);
+    auto a=ub<float>(8448,128);
+    auto ind=ub<uint32_t>(9216,32);
+    if(split) {
+        // Assemble the first 8 entries of each tile's t-th row of XX^T
+        // after the 24 XW^T logits, to reduce both in a single vector Add.
+        DataCopy(z,gm<float>(TMP)[t*32],DataCopyParams{20,3,static_cast<uint16_t>(n*4-3),1});
+        DataCopy(z[24],gm<float>(TMP)[sq_offset(n)+t*16],DataCopyParams{20,1,31,3});
+    } else {
+        DataCopy(z,gm<float>(TMP)[t*32],DataCopyParams{20,4,static_cast<uint16_t>((n-1)*4),0});
+    }
+    if(!prefetched) prepare_mixer(SCALE,BASE,task);
+    fence<HardEvent::MTE2_V>();
+    #pragma unroll
+    for(int i=1;i<20;++i) {
+        Add(z,z,z[i*32],32);
+        vbar();
+    }
+    Brcb(rm,z[24],1,{1,8});
+    vbar();
+    Muls(rm,rm[t*8],1.f/K,8); vbar();
+    Adds(rm,rm,ne,8); vbar();
+    Sqrt(rm,rm,8); vbar();
+    Div(rm,rm[64],rm,8); vbar();
+    const BinaryRepeatParams bc{1,1,0,8,8,0};
+    if(task==0) {
+        Mul(z[8],z[8],rm,16,1,bc); vbar();
+        Mul(z[8],z[8],rm[144],16,1,bc); vbar();
+        Add(z[8],z[8],base[8],16); vbar();
+        Gather(m,z[8],ind,static_cast<uint32_t>(0),32); vbar();
+        WholeReduceMax(a,m,4,4,1,1,1,ReduceOrder::ORDER_ONLY_VALUE); vbar();
+        Brcb(a[32],a,1,{1,8}); vbar();
+        Sub(m,m,a[32],32); vbar();
+        Exp(m,m,32); vbar();
+        row_norm<true>(m,a,he);
+        col_norm(m,a,he);
+        if(specialize && iters==20) {
+            #pragma unroll 4
+            for(int i=1;i<20;++i) {
+                row_norm<false>(m,a,he);
+                col_norm(m,a,he);
+            }
+        } else {
+            for(int i=1;i<iters;++i) {
+                row_norm<false>(m,a,he);
+                col_norm(m,a,he);
+            }
+        }
+        fence<HardEvent::V_MTE3>();
+        DataCopyPad(gm<float>(COMB)[t*16],m,DataCopyExtParams{4,16,0,0,0});
+    } else {
+        Mul(z,z,rm,8); vbar();
+        Mul(z,z,rm[128+(task-1)*8],8); vbar();
+        Add(z,z,base,8); vbar();
+        Gather(m,z,ind,static_cast<uint32_t>(0),8); vbar();
+        Muls(m,m,-1.f,8); vbar();
+        Exp(m,m,8); vbar();
+        Adds(m,m,1.f,8); vbar();
+        Div(m,rm[64],m,8); vbar();
+        if(task==1) Adds(m,m,he,8);
+        else Muls(m,m,2.f,8);
+        fence<HardEvent::V_MTE3>();
+        DataCopyPad(gm<float>(task==1 ? PRE : POST)[t*4],m,DataCopyExtParams{1,16,0,0,0});
+    }
+}
+
+// mode=0 CANN half-interval reduction and vector reciprocal
+// mode=1 CANN half-interval reduction and scalar sqrt
+// mode=2 legacy 80 lanes -> 10 -> 1 for diagnostics
+// mode=3 vector reciprocal with scalar extraction for Muls
+__aicore__ inline void normalize(GM_ADDR X,GM_ADDR Y,GM_ADDR GAMMA,GM_ADDR STATS,
+                                int t,float eps,int mode,bool prefetched=false) {
+    auto yb=ub<B>(0,H);
+    auto gb=ub<B>(12288,H);
+    auto yf=ub<float>(24576,H);
+    auto gf=ub<float>(49152,H);
+    auto sq=ub<float>(73728,H);
+    auto rm=ub<float>(98304,256);
+    DataCopy(yb,gm<B>(X)[t*H],H);
+    if(!prefetched) DataCopy(gb,gm<B>(GAMMA),H);
+    fence<HardEvent::MTE2_V>();
+    Cast(yf,yb,RoundMode::CAST_NONE,H);
+    if(!prefetched) Cast(gf,gb,RoundMode::CAST_NONE,H);
+    vbar();
+    Mul(sq,yf,yf,H);
+    Duplicate(rm[112],1.f,8); vbar();
+    if(mode==2) {
+        WholeReduceSum(rm,sq,64,80,1,1,8); vbar();
+        WholeReduceSum(rm[80],rm,8,10,1,1,1); vbar();
+        WholeReduceSum(rm[96],rm[80],10,1,1,1,1); vbar();
+    } else {
+        Add(sq,sq,sq[4096],1024); vbar();
+        #pragma unroll
+        for(int halfdim=2048;halfdim>=64;halfdim/=2) {
+            Add(sq,sq,sq[halfdim],halfdim); vbar();
+        }
+        WholeReduceSum(rm[96],sq,64,1,0,1,0); vbar();
+    }
+    if(mode==1) {
+        fence<HardEvent::V_S>();
+        float inv=1/sqrt(rm.GetValue(96)*(1.f/H)+eps);
+        Duplicate(rm[128],inv,8);
+        Muls(yf,yf,inv,H); vbar();
+    } else {
+        Brcb(rm[128],rm[96],1,{1,8}); vbar();
+        Muls(rm[128],rm[128],1.f/H,8); vbar();
+        Adds(rm[128],rm[128],eps,8); vbar();
+        Sqrt(rm[128],rm[128],8); vbar();
+        Div(rm[128],rm[112],rm[128],8); vbar();
+        if(mode==3) {
+            fence<HardEvent::V_S>();
+            Muls(yf,yf,rm.GetValue(128),H); vbar();
+        } else {
+            Mul(yf,yf,rm[128],64,80,BinaryRepeatParams{1,1,0,8,8,0}); vbar();
+        }
+    }
+    Mul(yf,yf,gf,H); vbar();
+    Cast(yb,yf,RoundMode::CAST_RINT,H);
+    fence<HardEvent::V_MTE3>();
+    DataCopy(gm<B>(Y)[t*H],yb,H);
+    if(STATS!=nullptr) DataCopy(gm<float>(STATS)[t*8],rm[128],8);
+}
+
+// ---- Stage 2 tiled variants (M>6). Bodies mirror the M<=6 fast path exactly;
+// only index mapping differs: GM outputs use t_global, tile tmp uses t_local.
+
+__aicore__ inline void post_collapse_tile(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADDR POST,
+    GM_ADDR COMB,GM_ADDR NEXT,GM_ADDR Y,GM_ADDR TMP,float eps,int tg,int tl,int lane) {
+    // Sequential reuse of UB on this core: drain prior call's MTE3 stores
+    // (they read dst/newr/yb UB) before overwriting UB below.
+    PipeBarrier<PIPE_ALL>();
+    constexpr int S = 5;
+    constexpr int D = H/S;
+    const uint32_t xo = tg*H + lane*D, ro = tg*4*H + lane*D, rol = tl*4*H + lane*D;
+    const BinaryRepeatParams bc{1,1,0,8,8,0};
+    const DataCopyParams rows{4, D/16, (H-D)/16, 0};
+    const DataCopyParams rows_out{4, D/16, 0, (H-D)/16};
+    auto coeff = ub<float>(0,32);
+    auto scale = ub<float>(256,256);
+    auto raw = ub<B>(2048, 6*D);
+    auto xf = ub<float>(16384, 6*D);
+    auto dst = ub<float>(40960, 4*D);
+    auto p = ub<float>(57344, 4*D);
+    auto newr = ub<B>(73728,4*D);
+    auto yf = ub<float>(81920,D);
+    auto yb = ub<B>(86016,D);
+
+    DataCopyPad(coeff, gm<float>(PRE)[tg*4], DataCopyExtParams{1,16,0,0,0},
+                DataCopyPadExtParams<float>{false,0,0,0.f});
+    DataCopyPad(coeff[8], gm<float>(POST)[tg*4], DataCopyExtParams{1,16,0,0,0},
+                DataCopyPadExtParams<float>{false,0,0,0.f});
+    DataCopy(coeff[16],gm<float>(COMB)[tg*16],16);
+    DataCopy(raw,gm<B>(X)[xo],D);
+    DataCopy(raw[D],gm<B>(R)[ro],rows);
+    fence<HardEvent::MTE2_V>();
+    Brcb(scale,coeff,4,{1,8});
+    Cast(xf,raw,RoundMode::CAST_NONE,5*D);
+    vbar();
+    #pragma unroll
+    for(int j=0;j<4;++j)
+        Mul(dst[j*D],xf,scale[(8+j)*8],64,D/64,bc);
+    #pragma unroll
+    for(int i=0;i<4;++i) {
+        #pragma unroll
+        for(int j=0;j<4;++j)
+            Mul(p[j*D],xf[(i+1)*D],scale[(16+4*i+j)*8],64,D/64,bc);
+        vbar();
+        Add(dst,dst,p,4*D);
+        vbar();
+    }
+    Cast(newr,dst,RoundMode::CAST_RINT,4*D);
+    fence<HardEvent::V_MTE3>();
+    DataCopy(gm<B>(NEXT)[ro],newr,rows_out);
+    vbar();
+    Cast(dst,newr,RoundMode::CAST_NONE,4*D);
+    vbar();
+    fence<HardEvent::V_MTE3>();
+    DataCopy(gm<float>(TMP)[rol],dst,DataCopyParams{4,D/8,0,(H-D)/8});
+    Mul(yf,dst,scale,64,D/64,bc);
+    #pragma unroll
+    for(int i=1;i<4;++i) {
+        vbar();
+        MulAddDst(yf,dst[i*D],scale[i*8],static_cast<uint64_t>(64),D/64,bc);
+    }
+    vbar();
+    Cast(yb,yf,RoundMode::CAST_RINT,D);
+    fence<HardEvent::V_MTE3>();
+    DataCopy(gm<B>(Y)[xo],yb,D);
+}
+
+__aicore__ inline void finish_tile(GM_ADDR TMP,GM_ADDR SQ,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE,
+    GM_ADDR POST,GM_ADDR COMB,int tc,int t0,float ne,float he,int iters,int task_local) {
+    PipeBarrier<PIPE_ALL>();
+    const int t = task_local % tc, task = task_local / tc, tg = t0 + t;
+    auto z=ub<float>(0,20*32);
+    auto base=ub<float>(6144,24);
+    auto scale=ub<float>(6272,8);
+    auto rm=ub<float>(6400,256);
+    auto m=ub<float>(8192,32);
+    auto a=ub<float>(8448,128);
+    auto ind=ub<uint32_t>(9216,32);
+    auto sqv=ub<float>(10240,20*32);
+    DataCopy(z,gm<float>(TMP)[t*32],DataCopyParams{20,4,static_cast<uint16_t>((TILE_M-1)*4),0});
+    prepare_mixer(SCALE,BASE,task);
+    fence<HardEvent::MTE2_V>();
+    #pragma unroll
+    for(int i=1;i<20;++i) {
+        Add(z,z,z[i*32],32);
+        vbar();
+    }
+    // Sqnorm: sum Gram[t][t] over the 20 K-tiles with the same sequential
+    // vector Add chain as the fast path (diag lives in the SQ buffer because
+    // the packed proj layout only carries Gram cols 0..7). Scalar adds were
+    // observed to drift 1 ULP vs the vector reduction.
+    DataCopy(sqv[24],gm<float>(SQ)[t*32 + (t%16)],DataCopyParams{20,1,static_cast<uint16_t>(TILE_M*4-1),3});
+    fence<HardEvent::MTE2_V>();
+    #pragma unroll
+    for(int i=1;i<20;++i) {
+        Add(sqv,sqv,sqv[i*32],32);
+        vbar();
+    }
+    Brcb(rm,sqv[24],1,{1,8});
+    vbar();
+    Muls(rm,rm[0],1.f/K,8); vbar();
+    Adds(rm,rm,ne,8); vbar();
+    Sqrt(rm,rm,8); vbar();
+    Div(rm,rm[64],rm,8); vbar();
+    const BinaryRepeatParams bc{1,1,0,8,8,0};
+    if(task==0) {
+        Mul(z[8],z[8],rm,16,1,bc); vbar();
+        Mul(z[8],z[8],rm[144],16,1,bc); vbar();
+        Add(z[8],z[8],base[8],16); vbar();
+        Gather(m,z[8],ind,static_cast<uint32_t>(0),32); vbar();
+        WholeReduceMax(a,m,4,4,1,1,1,ReduceOrder::ORDER_ONLY_VALUE); vbar();
+        Brcb(a[32],a,1,{1,8}); vbar();
+        Sub(m,m,a[32],32); vbar();
+        Exp(m,m,32); vbar();
+        row_norm<true>(m,a,he);
+        col_norm(m,a,he);
+        if(iters==20) {
+            #pragma unroll 4
+            for(int i=1;i<20;++i) {
+                row_norm<false>(m,a,he);
+                col_norm(m,a,he);
+            }
+        } else {
+            for(int i=1;i<iters;++i) {
+                row_norm<false>(m,a,he);
+                col_norm(m,a,he);
+            }
+        }
+        fence<HardEvent::V_MTE3>();
+        DataCopyPad(gm<float>(COMB)[tg*16],m,DataCopyExtParams{4,16,0,0,0});
+    } else {
+        Mul(z,z,rm,8); vbar();
+        Mul(z,z,rm[128+(task-1)*8],8); vbar();
+        Add(z,z,base,8); vbar();
+        Gather(m,z,ind,static_cast<uint32_t>(0),8); vbar();
+        Muls(m,m,-1.f,8); vbar();
+        Exp(m,m,8); vbar();
+        Adds(m,m,1.f,8); vbar();
+        Div(m,rm[64],m,8); vbar();
+        if(task==1) Adds(m,m,he,8);
+        else Muls(m,m,2.f,8);
+        fence<HardEvent::V_MTE3>();
+        DataCopyPad(gm<float>(task==1 ? PRE : POST)[tg*4],m,DataCopyExtParams{1,16,0,0,0});
+    }
+}
+}

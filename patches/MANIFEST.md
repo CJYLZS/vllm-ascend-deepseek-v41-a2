@@ -24,9 +24,14 @@
 | `patches/0014-v41-int8-long-kv-mooncake.patch` | `L2 upstreamable` | 关联 `#23515` | `local-v0.35` | 放行 `AscendStoreConnector` 外部 KV 池与 `#23515` 共存，并在 `infer_group_cache_families` 追加 `_int8g64` 后缀隔离 BF16 池键 |
 | `patches/0015-pr28032-hcpre-gmm-decode-opt.patch` | `L1 upstream-backport` | `vllm-ascend#28032` (OPEN) | `backported-v0.35` | 纯 AscendC 核优化 decode `HcPre`（L0A/L0B 宽 `tileK`）与 `A8W4 GMM`（单 slice 提前准备），与 `0013` 合并进自定义 OPP 并前置加载；待 `#28032` 合入上游后退休 |
 | `patches/0016-v41-triton-rope-scatter.patch` | `L2 upstreamable` | — | `local-v0.35` | `M≤32` 门控 Triton 融合 `interleave partial-RoPE + BF16 SWA Paged KV Scatter`（兼容 `INT8_LONG_KV=1`，`NPUGraph` 零回退；L3 实测 `8K c=1 23.39→22.89 ms (-2.14%)`，高精度/并发/Prefill 无损） |
+| `patches/0017-v41-a2-ascendc-mhc-fused.patch` | `L3 local-only` | — | `local-v0.35` | Round-2 `mhc_a2`：融合 AscendC `HcPost+HcPre`（mode 204；`DSV41_OPT_MHC=1`、`DSV41_OPT_MHC_MAX_M=96`），`.so` 搜 `/workspace/a2_decode_kernels/mhc_a2/`（`DSV41_OPT_MHC_SO` 覆盖）；M>门控/缺 `.so` 回退 vendor 链。内核源码 `kernels/a2_decode/mhc_a2/` |
+| `patches/0018-v41-a2-ascendc-ep20-moe.patch` | `L3 local-only` | — | `local-v0.35` | Round-2 `ep20`：EP8 W4A8 NZ 直读 MoE（20-block grid；`DSV41_OPT_EP8_MOE=1`），载入时逐层 bitwise 校验、严格回退；`.so` 搜 `/workspace/a2_decode_kernels/ep8_a2/`（`DSV41_OPT_EP8_SO` 覆盖）。内核源码 `kernels/a2_decode/ep8_a2/` |
+| `patches/0019-v41-a2-ascendc-qb8-qproj.patch` | `L3 local-only` | — | `local-v0.35` | Round-2 `qb8`：融合 Q_B W8A8 + partial-RoPE（mode 6，仅 T∈{5,6}；`DSV41_OPT_QB8=1`、`DSV41_OPT_QB8_MODE=6`），`qb8_rotary_skipped` 标记与 `0016` rope-scatter 共存（KV 分支不动），`.so` 搜 `/workspace/a2_decode_kernels/qkv_a2/`（`DSV41_OPT_QB8_SO` 覆盖）；含 `DSV41_OPT_ROPE_*` 兼容垫片（转发 `0016` 的 `VLLM_ASCEND_V41_TRITON_ROPE_*`）。内核源码 `kernels/a2_decode/qkv_a2/` |
 | `patches/1001-mm-encoder-data-parallel.patch` | `L3 local-only` | — | `rebased-v0.35` | 多模态 encoder 数据并行开关 |
 | `vllm-ttft-cpu-opt.patch` | `L2 upstreamable` | `vllm#75774` (OPEN) | `slimmed-v0.35` | `detokenizer.py` hunk 随上游 `#67153` 退休；保留 `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
 | `vllm.patch` | `L3 local-only` | — | `rebased-v0.35` | `deepseek_v41_encoding.py` 控制 token 零宽空格逃逸与空 developer content 保护 |
+
+> Round-2 打包说明：`0017`–`0019` 仅含经 L1+L2+L3 验证的 `mhc_a2`/`ep20`/`qb8` 钩子（自 opbench overlay 干净提取，`.so` 改搜 `/workspace/a2_decode_kernels/<kernel>/`，`start-server.sh` 按源码 sha256 在 `$SRC_DIR/a2_decode_kernels/` 编译缓存）；已否决实验 `WQ_WKV`/`META_ASYNC`/`QKV_FUSE`/`wo8` 未打包。内核思路 adapted 自 `chiro2001/dsv41-910-latency`（MITNC-1.1，clean A2 adaptation），见 `kernels/a2_decode/README.md`。
 
 ## 已退休补丁
 

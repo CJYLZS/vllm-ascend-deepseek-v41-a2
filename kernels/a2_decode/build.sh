@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Build the validated Round-2 A2 (Ascend 910B3, dav-2201) decode kernels:
+#   mhc_a2  fused HcPost+HcPre (mode 204)          -> mhc_a2/{libmhc_a2_kernel,mhc_a2}.so
+#   ep8_a2  EP8 W4A8 MoE, 20-block grid ("ep20")   -> ep8_a2/{libep20,ep20_op}.so
+#   qkv_a2  Q_B W8A8 + partial RoPE ("qb8", mode 6) -> qkv_a2/{libqkv910_kernel,qkv910}.so
+#
+# Runs INSIDE the v0.35.0rc1 image (quay.nju.edu.cn/ascend/vllm-ascend:v0.35.0rc1);
+# start-server.sh invokes it in a one-shot container and caches the outputs
+# under $SRC_DIR/a2_decode_kernels/ (sha256 stamp in .build-hash).
+#
+# Usage: bash build.sh [OUT_DIR]     (default /workspace/a2_decode_kernels_out)
+#   OUT_DIR/mhc_a2, OUT_DIR/ep8_a2, OUT_DIR/qkv_a2 receive the .so files.
+#   A2_ONLY=mhc|ep20|qb8 limits the build to one kernel (debug/smoke).
+#   HC=<dir> overrides hc_pre header dir (default below).
+#
+# Prerequisite: the patched (or image) vllm-ascend tree mounted at
+# /vllm-workspace/vllm-ascend (only mhc_a2 needs its hc_pre_cube_compute.h).
+# Kernel sources are vendored verbatim from the opbench A2 bring-up
+# (see README.md); only build plumbing differs from the original
+# per-kernel build.sh scripts.
+set -euo pipefail
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUT="${1:-/workspace/a2_decode_kernels_out}"
+ARCH="${A2_ARCH:-dav-2201}"
+ONLY="${A2_ONLY:-all}"
+mkdir -p "$OUT/mhc_a2" "$OUT/ep8_a2" "$OUT/qkv_a2"
+
+WORK="$(mktemp -d /tmp/a2_decode_build.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/.tmp" "$WORK/.cache"
+export TMPDIR="$WORK/.tmp" XDG_CACHE_HOME="$WORK/.cache" PYTHONPYCACHEPREFIX="$WORK/.cache/pycache"
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+
+# CANN env: the image may or may not preset ASCEND_HOME_PATH depending on entrypoint.
+if [ -z "${ASCEND_HOME_PATH:-}" ]; then
+  for f in /usr/local/Ascend/cann-*/aarch64-linux/bin/setenv.bash \
+           /usr/local/Ascend/ascend-toolkit/set_env.sh; do
+    if [ -f "$f" ]; then
+      # shellcheck disable=SC1090
+      source "$f"
+      break
+    fi
+  done
+fi
+: "${ASCEND_HOME_PATH:?Source CANN first (ASCEND_HOME_PATH unset)}"
+if [ -f "$ASCEND_HOME_PATH/aarch64-linux/asc/include/kernel_operator.h" ]; then
+  ASC_INC="$ASCEND_HOME_PATH/aarch64-linux/asc/include"
+elif [ -f "$ASCEND_HOME_PATH/include/kernel_operator.h" ]; then
+  ASC_INC="$ASCEND_HOME_PATH/include"
+else
+  echo "ERROR: kernel_operator.h not found under $ASCEND_HOME_PATH" >&2
+  find /usr/local/Ascend -name kernel_operator.h 2>/dev/null | head >&2
+  exit 1
+fi
+echo "[build] ARCH=$ARCH ASCEND_HOME_PATH=$ASCEND_HOME_PATH ASC_INC=$ASC_INC OUT=$OUT"
+
+read -r TORCH NPU PYINC < <(python3 -B - <<'PY'
+import importlib.util as u, sysconfig
+print(*(u.find_spec(p).submodule_search_locations[0] for p in ("torch", "torch_npu")),
+      sysconfig.get_paths()['include'])
+PY
+)
+HOST_INC=(-I"$TORCH/include" -I"$TORCH/include/torch/csrc/api/include" -I"$ASCEND_HOME_PATH/include" -I"$NPU/include" -I"$PYINC")
+HOST_LIB=(-L"$NPU/lib" -L"$TORCH/lib" -L"$ASCEND_HOME_PATH/lib64" -ltorch_npu -ltorch -ltorch_cpu -lc10 -lascendcl)
+
+build_mhc() {
+  local m="$SRC/mhc_a2" o="$OUT/mhc_a2" gen="$WORK/mhc_gen"
+  local hc="${HC:-/vllm-workspace/vllm-ascend/csrc/moe/hc_pre/op_kernel}"
+  if [ ! -f "$hc/hc_pre_cube_compute.h" ]; then
+    echo "ERROR: hc_pre_cube_compute.h not found at $hc" >&2
+    echo "       mount the vllm-ascend tree at /vllm-workspace/vllm-ascend or set HC=<dir>" >&2
+    exit 1
+  fi
+  mkdir -p "$gen"
+  python3 -B "$m/prepare.py" "$m/mhc910.asc" "$gen"
+  echo "[build] bisheng mhc_a2 kernel (dav-2201, TILE_M=64, HC=$hc)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared -DMHC_TILE_M=64 \
+    -I"$gen" -I"$m" -I"$hc" "$m/kernel.asc" \
+    -o "$o/libmhc_a2_kernel.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  g++ -fPIC -O2 -std=c++20 -DMHC_TILE_M=64 -c "$m/binding.cpp" -o "$WORK/mhc_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/mhc_a2.so" "$WORK/mhc_binding.o" -L"$o" -lmhc_a2_kernel \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK mhc_a2 -> $o/mhc_a2.so"
+}
+
+build_ep20() {
+  local e="$SRC/ep8_a2" o="$OUT/ep8_a2" stage="$WORK/ep8/src"
+  mkdir -p "$stage/moe" "$stage/probes/w4a8"
+  cp "$e/moe/a3_kernels.asc" "$e/moe/a3_stream.asc" "$e/moe/a3_vector.asc" "$e/moe/a3_nibbles.h" "$stage/moe/"
+  cp "$e/probes/w4a8/ep8gen.py" "$e/probes/w4a8/ep8end.asc" "$e/probes/w4a8/ep8_binding.cpp" "$stage/probes/w4a8/"
+  (cd "$stage/probes/w4a8" && python3 -B ep8gen.py --cores 20)
+  echo "[build] bisheng ep20 kernels (dav-2201, 20-block grid)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared \
+    -I"$stage/moe" -I"$ASC_INC" -I"$ASCEND_HOME_PATH/include" \
+    "$stage/probes/w4a8/tpbuild/ep20_dispatch.asc" \
+    "$stage/probes/w4a8/tpbuild/ep20_stream.asc" \
+    "$stage/probes/w4a8/tpbuild/ep20_activate.asc" \
+    "$stage/probes/w4a8/ep8end.asc" \
+    -o "$o/libep20.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  echo "[build] g++ ep8_binding.cpp -> ep20_op.so"
+  g++ -fPIC -O2 -std=c++20 -c "$stage/probes/w4a8/ep8_binding.cpp" -o "$WORK/ep20_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/ep20_op.so" "$WORK/ep20_binding.o" -L"$o" -lep20 \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK ep20 -> $o/ep20_op.so"
+}
+
+build_qb8() {
+  local q="$SRC/qkv_a2/qkv" o="$OUT/qkv_a2"
+  echo "[build] bisheng qb8 kernel (dav-2201, packed.asc + qb8.asc)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared \
+    -I"$ASC_INC" -I"$ASCEND_HOME_PATH/include" \
+    "$q/packed.asc" "$q/qb8.asc" \
+    -o "$o/libqkv910_kernel.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  echo "[build] g++ qkv binding -> qkv910.so"
+  g++ -fPIC -O2 -std=c++20 -c "$q/binding.cpp" -o "$WORK/qkv_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/qkv910.so" "$WORK/qkv_binding.o" -L"$o" -lqkv910_kernel \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK qb8 -> $o/qkv910.so"
+}
+
+case "$ONLY" in
+  all)  build_mhc; build_ep20; build_qb8 ;;
+  mhc)  build_mhc ;;
+  ep20) build_ep20 ;;
+  qb8)  build_qb8 ;;
+  *) echo "FATAL: A2_ONLY=$ONLY (应为 all|mhc|ep20|qb8)" >&2; exit 2 ;;
+esac
+
+echo "[build] ALL OK (only=$ONLY arch=$ARCH)"
+ls -la "$OUT"/*/*.so

@@ -157,6 +157,17 @@ if ! grep -q '^0013-' "$HERE/series.conf" 2>/dev/null; then
 fi
 CUSTOM_OPP_INT8_DIR="${CUSTOM_OPP_INT8_DIR:-$SRC_DIR/custom_opp_int8kv}"
 BINDING_FINGERPRINT_FILE="${BINDING_FINGERPRINT_FILE:-$SRC_DIR/.binding-fingerprint}"
+# Round-2 A2 AscendC decode 内核（0017 mhc_a2 / 0018 ep20 / 0019 qb8，默认开）：
+# 源码在 kernels/a2_decode/（仓内只留源码、无 .so），.so 按源码 sha256 缓存进
+# $SRC_DIR/a2_decode_kernels/ 并以 :ro 挂载到 /workspace/a2_decode_kernels
+# （同 custom_opp_int8kv 的指纹缓存模式）。关（A2_ASCENDC_KERNELS=0）时不挂载、
+# 不传 DSV41_OPT_*，三钩子全部走原生算子回退。
+A2_ASCENDC_KERNELS="${A2_ASCENDC_KERNELS:-1}"
+case "$A2_ASCENDC_KERNELS" in
+  0|1) ;;
+  *) echo "FATAL: A2_ASCENDC_KERNELS=$A2_ASCENDC_KERNELS（应为 0/1）" >&2; exit 2 ;;
+esac
+A2_DECODE_KERNELS_DIR="${A2_DECODE_KERNELS_DIR:-$SRC_DIR/a2_decode_kernels}"
 # 默认在 nope448_int8 + 0010 紧凑打包（默认模式）下固定 67793 块，消除动态 profiling ±1–2 block 抖动
 # 导致的 static_kernel 快照未命中；传 NUM_GPU_BLOCKS_OVERRIDE=0 或 auto 可回退动态 profiling。
 if [ "${NUM_GPU_BLOCKS_OVERRIDE+set}" != "set" ]; then
@@ -672,6 +683,57 @@ if [ "$INT8_LONG_KV" = "1" ]; then
   OPP_ENVS+=(-e "ASCEND_CUSTOM_OPP_PATH=/workspace/custom_opp_int8kv/vendors/custom_transformer:/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer")
 fi
 
+# ---- Round-2 A2 decode 内核编译缓存 + 挂载（0017/0018/0019，A2_ASCENDC_KERNELS=1）---
+# .so 不进 git：按 kernels/a2_decode/ 源码 sha256（.build-hash）判断缓存新鲜度，
+# 不一致或缺任一 .so 时用 $IMAGE 一次性容器编译（build.sh；mhc 头文件取自挂载的
+# vllm-ascend 树），产物落 $A2_DECODE_KERNELS_DIR/{mhc_a2,ep8_a2,qkv_a2}/，再 :ro
+# 挂到容器 /workspace/a2_decode_kernels。DRY_RUN 时只打印跳过信息（同 INT8 OPP
+# 模式），挂载与 env 仍写进 RUN_ARGS 供预览；钩子对缺 .so 本就原生回退，安全。
+A2_MOUNTS=()
+A2_ENVS=()
+if [ "$A2_ASCENDC_KERNELS" = "1" ]; then
+  A2_KERNELS_SRC="$HERE/kernels/a2_decode"
+  want_a2_hash=$({
+    printf 'image=%s\n' "$(image_identity)"
+    (cd "$A2_KERNELS_SRC" && find . -type f | sort | xargs sha256sum) 2>/dev/null || printf 'missing\n'
+  } | sha256sum | cut -d' ' -f1)
+  if [ ! -f "$A2_DECODE_KERNELS_DIR/.build-hash" ] \
+     || [ "$(cat "$A2_DECODE_KERNELS_DIR/.build-hash" 2>/dev/null || true)" != "$want_a2_hash" ] \
+     || [ ! -f "$A2_DECODE_KERNELS_DIR/mhc_a2/mhc_a2.so" ] \
+     || [ ! -f "$A2_DECODE_KERNELS_DIR/ep8_a2/ep20_op.so" ] \
+     || [ ! -f "$A2_DECODE_KERNELS_DIR/qkv_a2/qkv910.so" ]; then
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+      echo "[start] DRY_RUN=1：需要编译 A2 decode 内核（mhc_a2/ep20/qb8）-> $A2_DECODE_KERNELS_DIR（跳过落盘）" >&2
+    else
+      echo "[start] 编译 Round-2 A2 decode 内核（mhc_a2/ep20/qb8，首次约 2~4 min）-> $A2_DECODE_KERNELS_DIR"
+      mkdir -p "$A2_DECODE_KERNELS_DIR"
+      docker run --rm --privileged --entrypoint bash \
+        -v "$A2_KERNELS_SRC:/src_a2_decode:ro" \
+        -v "$A2_DECODE_KERNELS_DIR:/out:rw" \
+        -v "$SRC_DIR/vllm-ascend:/vllm-workspace/vllm-ascend:ro" \
+        "$IMAGE" -lc 'bash /src_a2_decode/build.sh /out'
+      printf '%s\n' "$want_a2_hash" > "$A2_DECODE_KERNELS_DIR/.build-hash"
+    fi
+  else
+    echo "[start] 复用已编译 A2 decode 内核：$A2_DECODE_KERNELS_DIR（${want_a2_hash:0:12}）"
+  fi
+  A2_MOUNTS+=(-v "$A2_DECODE_KERNELS_DIR:/workspace/a2_decode_kernels:ro")
+  # 已验证默认值（调用方同名环境变量可覆盖）；DSV41_OPT_ROPE_* 由 0019 垫片转发 0016。
+  A2_ENVS+=(
+    -e "DSV41_OPT_ROPE_SCATTER=${DSV41_OPT_ROPE_SCATTER:-1}"
+    -e "DSV41_OPT_ROPE_MAX_M=${DSV41_OPT_ROPE_MAX_M:-32}"
+    -e "DSV41_OPT_MHC=${DSV41_OPT_MHC:-1}"
+    -e "DSV41_OPT_MHC_MAX_M=${DSV41_OPT_MHC_MAX_M:-96}"
+    -e "DSV41_OPT_EP8_MOE=${DSV41_OPT_EP8_MOE:-1}"
+    -e "DSV41_OPT_QB8=${DSV41_OPT_QB8:-1}"
+    -e "DSV41_OPT_QB8_MODE=${DSV41_OPT_QB8_MODE:-6}"
+  )
+  # 可选 .so 路径覆盖（仅调用方显式设置时传入；钩子把空值当未设置处理）。
+  [ -z "${DSV41_OPT_MHC_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_MHC_SO=$DSV41_OPT_MHC_SO")
+  [ -z "${DSV41_OPT_EP8_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_EP8_SO=$DSV41_OPT_EP8_SO")
+  [ -z "${DSV41_OPT_QB8_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_QB8_SO=$DSV41_OPT_QB8_SO")
+fi
+
 PGO_MOUNTS=()
 PGO_DEST_EFF=""          # 预置：PREPARE_ONLY 的收尾行会引用它（set -u）
 if [ -n "$PGO_SO" ] && [ ! -f "$PGO_SO" ]; then
@@ -776,11 +838,13 @@ RUN_ARGS=(
   -e VLLM_ASCEND_STATIC_KERNEL_OP_CACHE="${VLLM_ASCEND_STATIC_KERNEL_OP_CACHE:-1}"
   -e VLLM_ASCEND_V41_COMPACT_KV_SLOTS="${VLLM_ASCEND_V41_COMPACT_KV_SLOTS}"
   "${OPP_ENVS[@]}"
+  "${A2_ENVS[@]}"
   ${JEMALLOC_EFF:+-e LD_PRELOAD=$JEMALLOC_EFF}
   "${PASSTHRU_ENVS[@]}"
   "${KV_ENVS[@]}"
   "${FEATURE_ENVS[@]}"
   "${OPP_MOUNTS[@]}"
+  "${A2_MOUNTS[@]}"
   "${PGO_MOUNTS[@]}"
   -v /usr/local/dcmi:/usr/local/dcmi:ro
   -v /usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64:ro

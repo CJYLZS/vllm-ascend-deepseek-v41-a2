@@ -7,6 +7,12 @@
 /runtime/
 /pgo/optim/
 
+# Round-2 A2 decode 内核构建产物（start-server.sh 编到 $SRC_DIR/a2_decode_kernels/，
+# 仓内只留 kernels/a2_decode/ 源码；*.so/*.o 兜底防手编产物误入 git）
+/a2_decode_kernels/
+*.so
+*.o
+
 # 通用
 *.log
 __pycache__/
