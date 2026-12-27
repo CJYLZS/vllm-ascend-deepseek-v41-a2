@@ -727,6 +727,7 @@ if [ "$A2_ASCENDC_KERNELS" = "1" ]; then
     -e "DSV41_OPT_EP8_MOE=${DSV41_OPT_EP8_MOE:-1}"
     -e "DSV41_OPT_QB8=${DSV41_OPT_QB8:-1}"
     -e "DSV41_OPT_QB8_MODE=${DSV41_OPT_QB8_MODE:-6}"
+    -e "DSV41_OPT_QB8_MAX_M=${DSV41_OPT_QB8_MAX_M:-128}"
   )
   # 可选 .so 路径覆盖（仅调用方显式设置时传入；钩子把空值当未设置处理）。
   [ -z "${DSV41_OPT_MHC_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_MHC_SO=$DSV41_OPT_MHC_SO")

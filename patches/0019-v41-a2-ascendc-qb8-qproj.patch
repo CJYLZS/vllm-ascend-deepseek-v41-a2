@@ -1,13 +1,15 @@
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index bca152dd4..d6796d6e5 100644
+index bca152dd4..f305024e7 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
-@@ -224,6 +224,216 @@ def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bo
+@@ -224,6 +224,251 @@ def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bo
          return False
  
  
-+# --- 0019 (R2 qb8): fused Q_B W8A8 quant-matmul + partial RoPE (AscendC
-+# qb8, mode 6, 16 AIC/32 AIV; DSV41_OPT_QB8=1, DSV41_OPT_QB8_MODE=6).
++# --- 0019 (R2 qb8, R3 multi-M): fused Q_B W8A8 quant-matmul + partial RoPE (AscendC
++# qb8, mode 6, 16 AIC/32 AIV; DSV41_OPT_QB8=1, DSV41_OPT_QB8_MODE=6,
++# DSV41_OPT_QB8_MAX_M=128). Applies for 1<=T<=DSV41_OPT_QB8_MAX_M (R3:
++# tiled path for T not in {5,6}); strict fallback to production otherwise.
 +# Layered on 0016: the KV branch (k_pe RoPE + _rope_scatter_swa) is
 +# untouched; qb8 marks the Q tensor and _apply_rotary skips exactly that
 +# marked call (qb8_rotary_skipped). Packed TP8-local weights
@@ -67,11 +69,16 @@ index bca152dd4..d6796d6e5 100644
 +    _DSV41_OPT_QB8_MODE = int(os.environ.get("DSV41_OPT_QB8_MODE", "6"))
 +except Exception:  # noqa: BLE001
 +    _DSV41_OPT_QB8_MODE = 6
++try:
++    _DSV41_OPT_QB8_MAX_M = int(os.environ.get("DSV41_OPT_QB8_MAX_M", "128"))
++except Exception:  # noqa: BLE001
++    _DSV41_OPT_QB8_MAX_M = 128
 +_QB8_LIB_TRIED = False
 +_QB8_LIB_OK = False
 +_QB8_BROKEN = False
 +_QB8_LUT = None
 +_QB8_SELFCHECKED = False
++_QB8_APPLIED_PENDING: set[int] = set()
 +
 +
 +def _qb8_load_lib() -> bool:
@@ -122,24 +129,33 @@ index bca152dd4..d6796d6e5 100644
 +        return not _QB8_BROKEN
 +    _QB8_SELFCHECKED = True
 +    try:
-+        g = torch.Generator(device="npu").manual_seed(4242)
-+        qr = torch.randn((6, 1280), generator=g, device="npu").bfloat16()
-+        qi, qs = torch_npu.npu_dynamic_quant(qr)
-+        phase = torch.randn((6, 32), generator=g, device="npu").repeat_interleave(2, dim=-1).view(6, 1, 1, 64)
-+        cos, sin = phase.cos().contiguous(), phase.sin().contiguous()
++        # M=6 (original path) always; M=24 (R3 tiled path) only when the
++        # gate allows it -- the R2 kernel rejects t outside {5,6} and
++        # must never be probed at M=24 (its TORCH_CHECK would poison
++        # the process-wide broken flag).
++        sizes = [(6, "")]
++        if _DSV41_OPT_QB8_MAX_M >= 24:
++            sizes.append((24, "_M24"))
 +        lin = attn.wq_b
-+        y = torch_npu.npu_quant_matmul(
-+            qi, lin.weight.detach(), lin.weight_scale.detach(),
-+            pertoken_scale=qs, output_dtype=torch.bfloat16)
-+        yr = y.view(6, 1, 8, 512)
-+        torch.ops._C_ascend.inplace_partial_rotary_mul(yr, cos, sin, "interleave", [448, 512])
-+        got = torch.ops.lxr_qkv910.query_rope(
-+            qi, qs, packed_w, packed_ws, cos, sin, _QB8_LUT, _DSV41_OPT_QB8_MODE)
-+        ok = bool(torch.equal(got.cpu(), yr.view(6, 8, 512).cpu()))
-+        _opt_note("qb8_selfcheck_pass" if ok else "qb8_selfcheck_fail")
-+        if not ok:
-+            _QB8_BROKEN = True
-+        return ok
++        for m, suffix in sizes:
++            g = torch.Generator(device="npu").manual_seed(4242 if m == 6 else 4242 + m)
++            qr = torch.randn((m, 1280), generator=g, device="npu").bfloat16()
++            qi, qs = torch_npu.npu_dynamic_quant(qr)
++            phase = torch.randn((m, 32), generator=g, device="npu").repeat_interleave(2, dim=-1).view(m, 1, 1, 64)
++            cos, sin = phase.cos().contiguous(), phase.sin().contiguous()
++            y = torch_npu.npu_quant_matmul(
++                qi, lin.weight.detach(), lin.weight_scale.detach(),
++                pertoken_scale=qs, output_dtype=torch.bfloat16)
++            yr = y.view(m, 1, 8, 512)
++            torch.ops._C_ascend.inplace_partial_rotary_mul(yr, cos, sin, "interleave", [448, 512])
++            got = torch.ops.lxr_qkv910.query_rope(
++                qi, qs, packed_w, packed_ws, cos, sin, _QB8_LUT, _DSV41_OPT_QB8_MODE)
++            ok = bool(torch.equal(got.cpu(), yr.view(m, 8, 512).cpu()))
++            _opt_note(f"qb8_selfcheck_pass{suffix}" if ok else f"qb8_selfcheck_fail{suffix}")
++            if not ok:
++                _QB8_BROKEN = True
++                return False
++        return True
 +    except Exception as exc:  # noqa: BLE001
 +        _opt_note(f"qb8_selfcheck_error:{type(exc).__name__}")
 +        _QB8_BROKEN = True
@@ -184,14 +200,33 @@ index bca152dd4..d6796d6e5 100644
 +    return packed or None
 +
 +
++def _qb8_note_applied(t: int) -> None:
++    """Marker qb8_applied_M=<t> (first per M), deferred across capture.
++
++    During ACLGraph capture no file IO may happen (and _opt_note would
++    consume the key without writing), so pending Ms are flushed on the
++    next eager _qb8_apply call. Set adds are capture-safe.
++    """
++    try:
++        capturing = bool(torch.npu.is_current_stream_capturing())
++    except Exception:  # noqa: BLE001
++        capturing = False
++    if capturing:
++        _QB8_APPLIED_PENDING.add(t)
++        return
++    for m in sorted(_QB8_APPLIED_PENDING | {t}):
++        _opt_note(f"qb8_applied_M={m}")
++    _QB8_APPLIED_PENDING.clear()
++
++
 +def _qb8_apply(owner, attn, qi, qs, cos, sin):
-+    """Fused Q_B + partial RoPE for T in {5,6}; None -> production path."""
++    """Fused Q_B + partial RoPE for 1<=T<=QB8_MAX_M; None -> production."""
 +    global _QB8_BROKEN
 +    if not _DSV41_OPT_QB8 or _QB8_BROKEN:
 +        return None
 +    try:
 +        t = int(qi.size(0)) if qi.dim() >= 1 else 0
-+        if t not in (5, 6):
++        if not (1 <= t <= _DSV41_OPT_QB8_MAX_M):
 +            _opt_note(f"qb8_fallback:M={t}")
 +            return None
 +        if (cos is None or sin is None or qi.dtype != torch.int8 or qi.size(1) != 1280
@@ -208,7 +243,7 @@ index bca152dd4..d6796d6e5 100644
 +            qi.contiguous(), qs.contiguous(), packed[0], packed[1],
 +            cos, sin, _QB8_LUT, _DSV41_OPT_QB8_MODE)
 +        q._lx_qb8_marker = (attn, cos, sin)
-+        _opt_note("qb8_applied")
++        _qb8_note_applied(t)
 +        return q
 +    except Exception as exc:  # noqa: BLE001
 +        _QB8_BROKEN = True
@@ -219,7 +254,7 @@ index bca152dd4..d6796d6e5 100644
  @eager_break_during_capture
  def dsa_v41_forward(
      hidden_states: torch.Tensor,
-@@ -605,6 +815,18 @@ class AscendDSAV41Impl:
+@@ -605,6 +850,18 @@ class AscendDSAV41Impl:
  
      @staticmethod
      def _apply_rotary(attn, value, cos, sin, *, inverse=False):
@@ -238,7 +273,7 @@ index bca152dd4..d6796d6e5 100644
          return DeviceOperator.apply_partial_rotary_inplace(
              value, cos, sin, start=attn.nope_head_dim, end=attn.head_dim, inverse=inverse
          )
-@@ -699,7 +921,9 @@ class AscendDSAV41Impl:
+@@ -699,7 +956,9 @@ class AscendDSAV41Impl:
                      qr = projection.quantize(qr)
                      q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                  else:
@@ -249,7 +284,7 @@ index bca152dd4..d6796d6e5 100644
                  kv_written = (
                      start_swa_cache_write is None
                      and _rope_scatter_swa(
-@@ -875,7 +1099,8 @@ class AscendDSAV41Impl:
+@@ -875,7 +1134,8 @@ class AscendDSAV41Impl:
                      finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
                  elif not write_cache_on_main:
                      self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))

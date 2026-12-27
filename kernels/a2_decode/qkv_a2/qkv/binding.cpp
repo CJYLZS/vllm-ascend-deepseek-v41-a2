@@ -54,7 +54,7 @@ T query_rope(const T& qi,const T& qs,const T& weights,const T& scales,const T& c
              const T& lut,int64_t mode) {
     TORCH_CHECK(mode>=0 && mode<12 && qi.dim()==2 && qi.size(1)==1280);
     const int n=qi.size(0);
-    TORCH_CHECK(n==5 || n==6);
+    TORCH_CHECK(n>=1 && n<=128);
     for(const auto& x : {qi,qs,weights,scales,lut}) {
         TORCH_CHECK(x.device()==qi.device() && x.is_contiguous());
     }
