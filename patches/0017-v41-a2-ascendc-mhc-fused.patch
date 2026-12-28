@@ -1,5 +1,5 @@
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
-index 170a179..f64e55c 100644
+index 170a179..f884fdb 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
 @@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
@@ -10,7 +10,7 @@ index 170a179..f64e55c 100644
  import vllm.envs as envs
  from torch import nn
  from transformers import PretrainedConfig
-@@ -1164,6 +1165,117 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
+@@ -1164,6 +1165,176 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
      return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
  
  
@@ -71,6 +71,8 @@ index 170a179..f64e55c 100644
 +    if not st["loaded"]:
 +        st["failed"] = True
 +        _mhc_marker(f"mhc_fallback:load_failed:{type(last_exc).__name__}")
++    elif _mhc_gate_enabled():
++        _mhc_install_gate_hook()
 +    return st["loaded"]
 +
 +
@@ -98,11 +100,64 @@ index 170a179..f64e55c 100644
 +    return os.environ.get("DSV41_OPT_MHC_FUSE_DQ", "0") == "1"
 +
 +
-+def _mhc_fused(layer, x, residual, mixes, projection, scale, base, norm, *, emit_q=False):
++def _mhc_gate_enabled():
++    return os.environ.get("DSV41_OPT_MHC_FUSE_GATE", "0") == "1"
++
++
++def _mhc_gate_max_m():
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_GATE_MAX_M", "96"))
++    except ValueError:
++        return 96
++
++
++def _mhc_install_gate_hook():
++    if _MHC_OPT_STATE.get("gate_hook_installed"):
++        return
++    try:
++        from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
++    except Exception as exc:  # noqa: BLE001
++        _mhc_marker(f"mhc_gate_hook_fail:{type(exc).__name__}")
++        return
++    orig_fwd = AscendGateLinear.forward
++    if getattr(orig_fwd, "_lxr_gate_hooked", False):
++        _MHC_OPT_STATE["gate_hook_installed"] = True
++        return
++
++    def _hooked_fwd(self, x):
++        gc = getattr(torch_npu, "_lxr_mhc_gate_cache", None)
++        if gc is not None and gc[0] == x.data_ptr() and gc[1] == tuple(x.shape):
++            out = gc[2]
++            _mhc_marker(f"mhc_gate_fused_hit M={x.shape[0]}")
++            return out if not self.return_bias else (out, None)
++        return orig_fwd(self, x)
++
++    _hooked_fwd._lxr_gate_hooked = True
++    AscendGateLinear.forward = _hooked_fwd
++    _MHC_OPT_STATE["gate_hook_installed"] = True
++    _mhc_marker("mhc_gate_hook_installed")
++
++
++def _mhc_fused(layer, x, residual, mixes, projection, scale, base, norm, *, emit_q=False, w_gate=None):
 +    if not _mhc_ensure_loaded():
 +        return None
 +    use_q = emit_q and _mhc_dq_enabled() and hasattr(torch.ops.lxr_mhc910_exact, "forward_q")
-+    if use_q:
++    use_gate = (
++        use_q
++        and w_gate is not None
++        and _mhc_gate_enabled()
++        and x.shape[0] <= _mhc_gate_max_m()
++        and hasattr(torch.ops.lxr_mhc910_exact, "forward_q_gate")
++    )
++    gate_entry = None
++    if use_gate:
++        out = torch.ops.lxr_mhc910_exact.forward_q_gate(
++            x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
++            norm.weight, w_gate, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++        nr, y, yq, ys, logits, post, comb, pre = out[:8]
++        dq_entry = (y.data_ptr(), tuple(y.shape), yq, ys)
++        gate_entry = (y.data_ptr(), tuple(y.shape), logits)
++    elif use_q:
 +        out = torch.ops.lxr_mhc910_exact.forward_q(
 +            x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
 +            norm.weight, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
@@ -117,40 +172,67 @@ index 170a179..f64e55c 100644
 +    st = _MHC_OPT_STATE
 +    st["fused"] += 1
 +    if st["fused"] == 1:
-+        _mhc_marker(f"mhc_fused_applied M={x.shape[0]} q={int(use_q)}")
++        _mhc_marker(f"mhc_fused_applied M={x.shape[0]} q={int(use_q)} gate={int(use_gate)}")
++    if use_gate:
++        _mhc_marker(f"mhc_gate_emitted M={x.shape[0]}")
 +    if st["fused"] == 85:
 +        _mhc_marker("mhc_boundaries_per_step>=85")
 +    if st["fused"] == 170:
 +        _mhc_marker("mhc_boundaries_2steps>=170")
++    if w_gate is not None:
++        return nr, y, MHCMixes(pre=pre, post=post, comb=comb), dq_entry, gate_entry
 +    return nr, y, MHCMixes(pre=pre, post=post, comb=comb), dq_entry
 +
 +
  class DeepseekV41DecoderLayer(nn.Module):
      """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
  
-@@ -1313,6 +1425,21 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1313,6 +1484,44 @@ class DeepseekV41DecoderLayer(nn.Module):
  
      def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
          norm = self.post_attention_layernorm
 +        if _mhc_handles(self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm):
++            _wg = None
++            if (
++                _mhc_gate_enabled()
++                and not self.use_sequence_parallel
++                and isinstance(self.mlp, DeepseekV41MoE)
++                and not hasattr(self.mlp.gate, "weight_fp32")
++                and self.mlp.gate.weight.dtype == torch.bfloat16
++                and self.mlp.gate.out_dtype == torch.float32
++                and self.mlp.gate.bias is None
++                and tuple(self.mlp.gate.weight.shape) == (384, 5120)
++                and self.mlp.gate.weight.is_contiguous()
++            ):
++                _wg = self.mlp.gate.weight
 +            fused = _mhc_fused(
-+                self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm, emit_q=True
++                self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm,
++                emit_q=True, w_gate=_wg,
 +            )
 +            if fused is not None:
-+                r2, y2, mixes2, dq_entry = fused
++                if _wg is not None:
++                    r2, y2, mixes2, dq_entry, gate_entry = fused
++                else:
++                    r2, y2, mixes2, dq_entry = fused
++                    gate_entry = None
 +                prev_dq = getattr(torch_npu, "_lxr_mhc_dq_cache", None) if dq_entry is not None else None
++                prev_gate = getattr(torch_npu, "_lxr_mhc_gate_cache", None) if gate_entry is not None else None
 +                if dq_entry is not None:
 +                    torch_npu._lxr_mhc_dq_cache = dq_entry
++                if gate_entry is not None:
++                    torch_npu._lxr_mhc_gate_cache = gate_entry
 +                try:
 +                    y2 = self.mlp(y2, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
 +                finally:
 +                    if dq_entry is not None:
 +                        torch_npu._lxr_mhc_dq_cache = prev_dq
++                    if gate_entry is not None:
++                        torch_npu._lxr_mhc_gate_cache = prev_gate
 +                return r2, y2, mixes2
          if self._supports_deepgemm_mega_mhc(x, residual, norm):
              args = self._mega_mhc_args(
                  x,
-@@ -1353,7 +1480,17 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1353,7 +1562,17 @@ class DeepseekV41DecoderLayer(nn.Module):
      def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
          norm = self.input_layernorm
          # Engram must update the materialized residual before attention.
@@ -169,7 +251,7 @@ index 170a179..f64e55c 100644
              return None
          args = self._mega_mhc_args(
              x,
-@@ -1406,18 +1543,28 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1406,18 +1625,28 @@ class DeepseekV41DecoderLayer(nn.Module):
          next_layer: DeepseekV41DecoderLayer | None = None,
      ):
          packed_qkv = None

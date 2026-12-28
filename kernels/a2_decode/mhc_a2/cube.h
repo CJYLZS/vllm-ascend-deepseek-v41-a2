@@ -285,6 +285,195 @@ __aicore__ inline void project_tile_piped(GM_ADDR XF, GM_ADDR PROJ, GM_ADDR SQ, 
     }
 }
 
+// ---- R8 P0: Fused Router Gate (BF16 [n, 5120] x BF16 [384, 5120]^T -> FP32 [n, 384]) ----
+// Runs on AIC 0..11 (32 columns/core). Zero extra HBM: reads ND gate weight directly
+// via Nd2Nz into B1 [192 KiB, 512 KiB). Each 16x16 fractal in zN of [N, K] is already
+// in (K/16, N/16, 16(N), 16(K)) order matching L0B nZ of [K, N] (ifTranspose=false).
+constexpr int GATE_H = 5120;
+constexpr int GATE_E = 384;
+constexpr int GATE_W = 32;
+constexpr int GATE_D = 512;
+constexpr uint32_t GATE_B1_OFF = 192u * 1024u;
+static_assert(GATE_B1_OFF + GATE_W * GATE_H * sizeof(bfloat16_t) == 512u * 1024u);
+
+__aicore__ inline void gate_preload_w(GM_ADDR WG, int bid) {
+    if (bid >= 12) return;
+    PipeBarrier<PIPE_ALL>();
+    auto b1 = LocalTensor<bfloat16_t>(TPosition::B1, GATE_B1_OFF, GATE_W * GATE_H);
+    auto src = gm<bfloat16_t>(WG)[bid * GATE_W * GATE_H];
+    src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+    Nd2NzParams p{};
+    p.ndNum = 1;
+    p.nValue = GATE_W;
+    p.dValue = GATE_H;
+    p.srcNdMatrixStride = 0;
+    p.srcDValue = GATE_H;
+    p.dstNzC0Stride = GATE_W;
+    p.dstNzNStride = 1;
+    p.dstNzMatrixStride = 0;
+    DataCopy(b1, src, p);
+    fence<HardEvent::MTE2_MTE1>();
+}
+
+// Issue one [mr, GATE_KC] BF16 tile of Y into A1 bank (size 32*1024*2B = 64 KiB).
+constexpr int GATE_KC = 1024;
+constexpr int GATE_NCH = GATE_H / GATE_KC; // 5
+static_assert(2 * 32 * GATE_KC * sizeof(bfloat16_t) <= GATE_B1_OFF);
+
+__aicore__ inline void gate_issue_a1_32(GM_ADDR Y, int r0, int mr, int ch, int bank) {
+    auto a1 = LocalTensor<bfloat16_t>(TPosition::A1, bank * 65536u, 32 * GATE_KC);
+    Nd2NzParams py{};
+    py.ndNum = 1;
+    py.nValue = mr;
+    py.dValue = GATE_KC;
+    py.srcNdMatrixStride = 0;
+    py.srcDValue = GATE_H;
+    py.dstNzC0Stride = 32;
+    py.dstNzNStride = 1;
+    py.dstNzMatrixStride = 0;
+    DataCopy(a1, gm<bfloat16_t>(Y)[r0 * GATE_H + ch * GATE_KC], py);
+    SetFlag<HardEvent::MTE2_MTE1>(bank ? EVENT_ID1 : EVENT_ID0);
+}
+
+__aicore__ inline void gate_project(GM_ADDR Y, GM_ADDR LOGITS, int n, int bid) {
+    if (bid >= 12) return;
+    auto b1 = LocalTensor<bfloat16_t>(TPosition::B1, GATE_B1_OFF, GATE_W * GATE_H);
+    auto b2 = LocalTensor<bfloat16_t>(TPosition::B2, 0, 2 * GATE_W * GATE_D);
+
+    LoadData2DParams lb{};
+    lb.startIndex = 0;
+    lb.repeatTimes = (GATE_W * GATE_D) / 256;
+    lb.srcStride = 1;
+    lb.sid = 0;
+    lb.dstGap = 0;
+    lb.ifTranspose = false;
+    lb.addrMode = 0;
+
+    if (n <= 16) {
+        // Fast single-tile path for M<=16 (M=6 decode): single A1 load, pipelined L0, no PIPE_M barrier.
+        auto a1 = LocalTensor<bfloat16_t>(TPosition::A1, 0, 16 * GATE_H);
+        auto a2 = LocalTensor<bfloat16_t>(TPosition::A2, 0, 2 * 16 * GATE_D);
+        auto c = LocalTensor<float>(TPosition::CO1, 0, 16 * GATE_W);
+        LoadData2DParams la{};
+        la.startIndex = 0; la.repeatTimes = GATE_D / 16; la.srcStride = 1;
+        la.sid = 0; la.dstGap = 0; la.ifTranspose = false; la.addrMode = 0;
+        Nd2NzParams py{};
+        py.ndNum = 1; py.nValue = n; py.dValue = GATE_H; py.srcNdMatrixStride = 0;
+        py.srcDValue = GATE_H; py.dstNzC0Stride = 16; py.dstNzNStride = 1; py.dstNzMatrixStride = 0;
+        DataCopy(a1, gm<bfloat16_t>(Y), py);
+        fence<HardEvent::MTE2_MTE1>();
+        SetFlag<HardEvent::M_MTE1>(EVENT_ID0);
+        SetFlag<HardEvent::M_MTE1>(EVENT_ID1);
+        for (int s = 0; s < GATE_H / GATE_D; ++s) {
+            const int k = s * GATE_D;
+            const int slot = s & 1;
+            const auto ev = slot ? EVENT_ID1 : EVENT_ID0;
+            WaitFlag<HardEvent::M_MTE1>(ev);
+            LoadData(a2[slot * 16 * GATE_D], a1[k * 16], la);
+            LoadData(b2[slot * GATE_W * GATE_D], b1[k * GATE_W], lb);
+            SetFlag<HardEvent::MTE1_M>(ev);
+            WaitFlag<HardEvent::MTE1_M>(ev);
+            MmadParams mm{};
+            mm.m = 16; mm.n = GATE_W; mm.k = GATE_D;
+            mm.cmatrixInitVal = (s == 0); mm.cmatrixSource = false; mm.unitFlag = 0;
+            Mmad(c, a2[slot * 16 * GATE_D], b2[slot * GATE_W * GATE_D], mm);
+            PipeBarrier<PIPE_M>();
+            SetFlag<HardEvent::M_MTE1>(ev);
+        }
+        WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+        WaitFlag<HardEvent::M_MTE1>(EVENT_ID1);
+        fence<HardEvent::M_FIX>();
+        DataCopyCO12DstParams out{};
+        out.nSize = GATE_W; out.mSize = n; out.quantPre = QuantMode_t::NoQuant;
+        out.nz2ndEn = true; out.dstStride = GATE_E; out.srcStride = 16; out.unitFlag = 0;
+        SetFixpipeNz2ndFlag(1, 1, 1);
+        DataCopy(gm<float>(LOGITS)[bid * GATE_W], c, out);
+        return;
+    }
+
+    // Double-buffered A1 (2x64 KiB, M=32xK=1024), L0A/L0B (2x32x512), CO1 (2x32x32).
+    auto a2 = LocalTensor<bfloat16_t>(TPosition::A2, 0, 2 * 32 * GATE_D);
+    auto c_all = LocalTensor<float>(TPosition::CO1, 0, 2 * 32 * GATE_W);
+    LoadData2DParams la{};
+    la.startIndex = 0; la.repeatTimes = GATE_D / 16; la.srcStride = 2;
+    la.sid = 0; la.dstGap = 0; la.ifTranspose = false; la.addrMode = 0;
+
+    const int n_rb = (n + 31) / 32;
+    const int total_t = n_rb * GATE_NCH;
+    SetFlag<HardEvent::M_MTE1>(EVENT_ID0);
+    SetFlag<HardEvent::M_MTE1>(EVENT_ID1);
+    SetFlag<HardEvent::FIX_M>(EVENT_ID0);
+    SetFlag<HardEvent::FIX_M>(EVENT_ID1);
+
+    gate_issue_a1_32(Y, 0, (n < 32 ? n : 32), 0, 0);
+    if (total_t > 1) {
+        const int rb1 = 1 / GATE_NCH;
+        const int ch1 = 1 % GATE_NCH;
+        const int r01 = rb1 * 32;
+        const int mr1 = (n - r01 < 32) ? (n - r01) : 32;
+        gate_issue_a1_32(Y, r01, mr1, ch1, 1);
+    }
+
+    int l0_slot = 0;
+    for (int t = 0; t < total_t; ++t) {
+        const int rb = t / GATE_NCH;
+        const int ch = t % GATE_NCH;
+        const int r0 = rb * 32;
+        const int mr = (n - r0 < 32) ? (n - r0) : 32;
+        const int bank = t & 1;
+        const auto ev_a = bank ? EVENT_ID1 : EVENT_ID0;
+        const auto ev_r = (rb & 1) ? EVENT_ID1 : EVENT_ID0;
+        auto a1 = LocalTensor<bfloat16_t>(TPosition::A1, bank * 65536u, 32 * GATE_KC);
+        auto c = c_all[(rb & 1) * (32 * GATE_W)];
+
+        WaitFlag<HardEvent::MTE2_MTE1>(ev_a);
+        if (ch == 0) WaitFlag<HardEvent::FIX_M>(ev_r);
+        for (int sub = 0; sub < 2; ++sub) {
+            const int k_sub = sub * GATE_D;
+            const int k_abs = ch * GATE_KC + k_sub;
+            const auto ev_l = l0_slot ? EVENT_ID1 : EVENT_ID0;
+            WaitFlag<HardEvent::M_MTE1>(ev_l);
+            LoadData(a2[l0_slot * 32 * GATE_D], a1[k_sub * 32], la);
+            LoadData(a2[l0_slot * 32 * GATE_D + 16 * GATE_D], a1[k_sub * 32 + 256], la);
+            LoadData(b2[l0_slot * GATE_W * GATE_D], b1[k_abs * GATE_W], lb);
+            SetFlag<HardEvent::MTE1_M>(ev_l);
+            WaitFlag<HardEvent::MTE1_M>(ev_l);
+            MmadParams mm{};
+            mm.m = 32; mm.n = GATE_W; mm.k = GATE_D;
+            mm.cmatrixInitVal = (ch == 0 && sub == 0);
+            mm.cmatrixSource = false; mm.unitFlag = 0;
+            Mmad(c, a2[l0_slot * 32 * GATE_D], b2[l0_slot * GATE_W * GATE_D], mm);
+            PipeBarrier<PIPE_M>();
+            SetFlag<HardEvent::M_MTE1>(ev_l);
+            l0_slot ^= 1;
+        }
+        if (t + 2 < total_t) {
+            SetFlag<HardEvent::MTE1_MTE2>(ev_a);
+            WaitFlag<HardEvent::MTE1_MTE2>(ev_a);
+            const int nt = t + 2;
+            const int nrb = nt / GATE_NCH;
+            const int nch = nt % GATE_NCH;
+            const int nr0 = nrb * 32;
+            const int nmr = (n - nr0 < 32) ? (n - nr0) : 32;
+            gate_issue_a1_32(Y, nr0, nmr, nch, bank);
+        }
+        if (ch == GATE_NCH - 1) {
+            SetFlag<HardEvent::M_FIX>(ev_r);
+            WaitFlag<HardEvent::M_FIX>(ev_r);
+            DataCopyCO12DstParams out{};
+            out.nSize = GATE_W; out.mSize = mr; out.quantPre = QuantMode_t::NoQuant;
+            out.nz2ndEn = true; out.dstStride = GATE_E; out.srcStride = 32; out.unitFlag = 0;
+            SetFixpipeNz2ndFlag(1, 1, 1);
+            DataCopy(gm<float>(LOGITS)[r0 * GATE_E + bid * GATE_W], c, out);
+            SetFlag<HardEvent::FIX_M>(ev_r);
+        }
+    }
+    WaitFlag<HardEvent::M_MTE1>(EVENT_ID0);
+    WaitFlag<HardEvent::M_MTE1>(EVENT_ID1);
+    WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
+    WaitFlag<HardEvent::FIX_M>(EVENT_ID1);
+}
+
 __aicore__ inline void cube_dispatch(GM_ADDR tmp, GM_ADDR w, int n, int projection, bool preload=false) {
     if(preload && projection==4) { project<512,true,1024,true,true>(tmp,n); return; }
     switch (projection) {
