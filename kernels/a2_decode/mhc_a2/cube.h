@@ -34,8 +34,19 @@ __aicore__ inline void original_cube(GM_ADDR TMP, GM_ADDR W, int n, int bid=GetB
 
 // On split projections, the first 64 KiB tile does not depend on X.
 // It can reach L0B while AIVs are still rounding post and collapse.
-__aicore__ inline void preload_b() {
-    auto l1b=LocalTensor<float>(TPosition::B1,131072,32768);
+template<uint32_t L1B_OFF = 131072u>
+__aicore__ inline void load_cube_w_at(GM_ADDR W) {
+    auto l1b=LocalTensor<float>(TPosition::B1,L1B_OFF,32768);
+    Nd2NzParams p{};
+    p.ndNum=1; p.nValue=24; p.dValue=MIX_K;
+    p.srcNdMatrixStride=1; p.srcDValue=4*H;
+    p.dstNzC0Stride=32; p.dstNzNStride=1; p.dstNzMatrixStride=1;
+    DataCopy(l1b,gm<float>(W)[GetBlockIdx()*MIX_K],p);
+}
+
+template<uint32_t L1B_OFF = 131072u>
+__aicore__ inline void preload_b_at() {
+    auto l1b=LocalTensor<float>(TPosition::B1,L1B_OFF,32768);
     auto b=LocalTensor<float>(TPosition::B2,0,16384);
     LoadData2DParams ld{};
     ld.startIndex=0; ld.repeatTimes=128; ld.srcStride=1; ld.dstGap=0;
@@ -43,11 +54,13 @@ __aicore__ inline void preload_b() {
     LoadData(b,l1b,ld);
 }
 
-template<int STEPK, bool SEPARATE, int SQK=STEPK, bool PACK=false, bool PRELOAD=false>
+__aicore__ inline void preload_b() { preload_b_at<131072u>(); }
+
+template<int STEPK, bool SEPARATE, int SQK=STEPK, bool PACK=false, bool PRELOAD=false, uint32_t L1B_OFF = 131072u>
 __aicore__ inline void project(GM_ADDR TMP,int n, int bid=GetBlockIdx()) {
     static_assert(512%STEPK==0 && 1024%SQK==0);
     auto l1a=LocalTensor<float>(TPosition::A1,0,16384);
-    auto l1b=LocalTensor<float>(TPosition::B1,131072,32768);
+    auto l1b=LocalTensor<float>(TPosition::B1,L1B_OFF,32768);
     auto a=LocalTensor<float>(TPosition::A2,0,16384);
     auto b=LocalTensor<float>(TPosition::B2,0,16384);
     auto c=LocalTensor<float>(TPosition::CO1,0,768);
@@ -293,25 +306,58 @@ constexpr int GATE_H = 5120;
 constexpr int GATE_E = 384;
 constexpr int GATE_W = 32;
 constexpr int GATE_D = 512;
+#ifndef MHC_GATE_L2_CACHE
+#define MHC_GATE_L2_CACHE 1
+#endif
 constexpr uint32_t GATE_B1_OFF = 192u * 1024u;
+constexpr int GATE_LO_K = 1024;
+constexpr uint32_t GATE_HI_B1_OFF = GATE_B1_OFF + GATE_W * GATE_LO_K * sizeof(bfloat16_t);
 static_assert(GATE_B1_OFF + GATE_W * GATE_H * sizeof(bfloat16_t) == 512u * 1024u);
+static_assert(GATE_HI_B1_OFF == 256u * 1024u);
 
-__aicore__ inline void gate_preload_w(GM_ADDR WG, int bid) {
+__aicore__ inline void gate_preload_w_range(GM_ADDR WG, int bid, uint32_t b1_off, int k0, int klen) {
     if (bid >= 12) return;
-    PipeBarrier<PIPE_ALL>();
-    auto b1 = LocalTensor<bfloat16_t>(TPosition::B1, GATE_B1_OFF, GATE_W * GATE_H);
-    auto src = gm<bfloat16_t>(WG)[bid * GATE_W * GATE_H];
+    auto b1 = LocalTensor<bfloat16_t>(TPosition::B1, b1_off, GATE_W * klen);
+    auto src = gm<bfloat16_t>(WG)[bid * GATE_W * GATE_H + k0];
+#if !MHC_GATE_L2_CACHE
     src.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+#endif
     Nd2NzParams p{};
     p.ndNum = 1;
     p.nValue = GATE_W;
-    p.dValue = GATE_H;
+    p.dValue = klen;
     p.srcNdMatrixStride = 0;
     p.srcDValue = GATE_H;
     p.dstNzC0Stride = GATE_W;
     p.dstNzNStride = 1;
     p.dstNzMatrixStride = 0;
     DataCopy(b1, src, p);
+}
+
+// V7 fast_q_gate: L1B is shifted to [64..192 KiB), disjoint from gate_b1 [192..512 KiB).
+// Runs in Phase 1 concurrently with AIV post_collapse (no PipeBarrier needed before MTE2).
+__aicore__ inline void gate_preload_w_full(GM_ADDR WG, int bid) {
+    gate_preload_w_range(WG, bid, GATE_B1_OFF, 0, GATE_H);
+}
+
+// V7 tiled_q_gate: [256..512 KiB) is untouched by l1a [0..128 KiB) and l1b [128..256 KiB).
+// Load the upper 80% (K=1024..5120, 256 KiB) in Phase 1 behind run_post_collapse_tiled.
+__aicore__ inline void gate_preload_w_hi(GM_ADDR WG, int bid) {
+    gate_preload_w_range(WG, bid, GATE_HI_B1_OFF, GATE_LO_K, GATE_H - GATE_LO_K);
+}
+
+// V7 tiled_q_gate: load remaining 20% (K=0..1024, 64 KiB) into [192..256 KiB) after last tile.
+__aicore__ inline void gate_preload_w_lo(GM_ADDR WG, int bid) {
+    if (bid >= 12) return;
+    PipeBarrier<PIPE_ALL>();
+    gate_preload_w_range(WG, bid, GATE_B1_OFF, 0, GATE_LO_K);
+    fence<HardEvent::MTE2_MTE1>();
+}
+
+__aicore__ inline void gate_preload_w(GM_ADDR WG, int bid) {
+    if (bid >= 12) return;
+    PipeBarrier<PIPE_ALL>();
+    gate_preload_w_range(WG, bid, GATE_B1_OFF, 0, GATE_H);
     fence<HardEvent::MTE2_MTE1>();
 }
 
