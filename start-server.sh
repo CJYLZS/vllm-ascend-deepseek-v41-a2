@@ -157,7 +157,7 @@ if ! grep -q '^0013-' "$HERE/series.conf" 2>/dev/null; then
 fi
 CUSTOM_OPP_INT8_DIR="${CUSTOM_OPP_INT8_DIR:-$SRC_DIR/custom_opp_int8kv}"
 BINDING_FINGERPRINT_FILE="${BINDING_FINGERPRINT_FILE:-$SRC_DIR/.binding-fingerprint}"
-# Round-2/3/4 A2 AscendC decode 内核（0017 mhc_a2 / 0018 ep20_mid / 0019 qb8 / 0020 w8a8_nz，默认开）：
+# Round-2..8 A2 AscendC decode 内核（0017：mhc_a2 / ep20_mid / qb8 / w8a8_nz / DQ 复用，默认开）：
 # 源码在 kernels/a2_decode/（仓内只留源码、无 .so），.so 按源码 sha256 缓存进
 # $SRC_DIR/a2_decode_kernels/ 并以 :ro 挂载到 /workspace/a2_decode_kernels
 # （同 custom_opp_int8kv 的指纹缓存模式）。关（A2_ASCENDC_KERNELS=0）时不挂载、
@@ -340,9 +340,6 @@ series_fingerprint() {
     done
     # vllm-1214.patch 已退休，恒走 vllm.patch
     (cd "$HERE" && md5sum "vllm.patch" 2>/dev/null)
-    if [ "$EC_PATCH" = "1" ]; then
-      (cd "$HERE" && md5sum "vllm-ec.patch" 2>/dev/null)
-    fi
     if [ "$VLLM_TTFT_CPU_OPT_PATCH" = "1" ]; then
       (cd "$HERE" && md5sum "vllm-ttft-cpu-opt.patch" 2>/dev/null)
     fi
@@ -683,7 +680,7 @@ if [ "$INT8_LONG_KV" = "1" ]; then
   OPP_ENVS+=(-e "ASCEND_CUSTOM_OPP_PATH=/workspace/custom_opp_int8kv/vendors/custom_transformer:/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer")
 fi
 
-# ---- Round-2/3/4 A2 decode 内核编译缓存 + 挂载（0017/0018/0019/0020，A2_ASCENDC_KERNELS=1）---
+# ---- Round-2..8 A2 decode 内核编译缓存 + 挂载（0017-v41-a2-ascendc-decode-kernels.patch，A2_ASCENDC_KERNELS=1）---
 # .so 不进 git：按 kernels/a2_decode/ 源码 sha256（.build-hash）判断缓存新鲜度，
 # 不一致或缺任一 .so 时用 $IMAGE 一次性容器编译（build.sh；mhc 头文件取自挂载的
 # vllm-ascend 树），产物落 $A2_DECODE_KERNELS_DIR/{mhc_a2,ep8_a2,qkv_a2,w8a8_nz}/，再 :ro
@@ -719,7 +716,7 @@ if [ "$A2_ASCENDC_KERNELS" = "1" ]; then
     echo "[start] 复用已编译 A2 decode 内核：$A2_DECODE_KERNELS_DIR（${want_a2_hash:0:12}）"
   fi
   A2_MOUNTS+=(-v "$A2_DECODE_KERNELS_DIR:/workspace/a2_decode_kernels:ro")
-  # 已验证默认值（调用方同名环境变量可覆盖）；DSV41_OPT_ROPE_* 由 0019 垫片转发 0016。
+  # 已验证默认值（调用方同名环境变量可覆盖）；DSV41_OPT_ROPE_* 由 0017 中原 0019 垫片转发 0016。
   A2_ENVS+=(
     -e "DSV41_OPT_ROPE_SCATTER=${DSV41_OPT_ROPE_SCATTER:-1}"
     -e "DSV41_OPT_ROPE_MAX_M=${DSV41_OPT_ROPE_MAX_M:-32}"

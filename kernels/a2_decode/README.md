@@ -32,7 +32,7 @@ bash kernels/a2_decode/build.sh /workspace/a2_decode_kernels_out
 `start-server.sh` does this automatically when `A2_ASCENDC_KERNELS=1`
 (default) and the cached `.build-hash` mismatches the source hash.
 
-Runtime `.so` lookup (patches 0017–0020): explicit `DSV41_OPT_{MHC,EP8,QB8,W8A8_NZ}_SO`
+Runtime `.so` lookup (`patches/0017-v41-a2-ascendc-decode-kernels.patch`): explicit `DSV41_OPT_{MHC,EP8,QB8,W8A8_NZ}_SO`
 override, else `/workspace/a2_decode_kernels/<subdir>/<file>.so`, else the
 legacy `/workspace/<kernel>_build/<file>.so` opbench mount. Missing `.so`
 falls back cleanly to the native vllm-ascend ops.
@@ -43,4 +43,4 @@ Kernel ideas and the A3 reference implementations were adapted for A2
 (910B3 / `dav-2201`) from the community `chiro2001/dsv41-910-latency`
 project (MITNC-1.1), via a clean A2 adaptation in opbench (same numerics,
 bitwise-validated on 910B3). Vendored sources keep their upstream form;
-see `patches/MANIFEST.md` (0017–0019) for the integration notes.
+see `patches/MANIFEST.md` (`0017-v41-a2-ascendc-decode-kernels.patch`) for the integration notes.
