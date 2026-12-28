@@ -585,6 +585,8 @@ if [ "$INT8_LONG_KV" = "1" ]; then
       (cd "$SRC_DIR/vllm-ascend/csrc/attention/sparse_flash_mla_int8_kv" && find . -type f | sort | xargs sha256sum) 2>/dev/null || printf 'missing\n'
       (cd "$SRC_DIR/vllm-ascend/csrc/moe/hc_pre" && find . -type f | sort | xargs sha256sum) 2>/dev/null || printf 'missing\n'
       (cd "$SRC_DIR/vllm-ascend/csrc/gmm/grouped_matmul_swiglu_quant_v2" && find . -type f | sort | xargs sha256sum) 2>/dev/null || printf 'missing\n'
+      (cd "$SRC_DIR/vllm-ascend/csrc/attention/quant_lightning_indexer_v2" && find . -type f | sort | xargs sha256sum) 2>/dev/null || printf 'missing\n'
+      (cd "$SRC_DIR/vllm-ascend/csrc/attention/quant_lightning_indexer_v2_metadata" && find . -type f | sort | xargs sha256sum) 2>/dev/null || printf 'missing\n'
     } | sha256sum | cut -d' ' -f1)
     if [ ! -f "$CUSTOM_OPP_INT8_DIR/.opp-fingerprint" ] \
        || [ "$(cat "$CUSTOM_OPP_INT8_DIR/.opp-fingerprint" 2>/dev/null || true)" != "$want_int8_opp_fp" ] \
@@ -594,7 +596,7 @@ if [ "$INT8_LONG_KV" = "1" ]; then
       elif [ "${SKIP_OPP_BUILD:-0}" = "1" ]; then
         echo "[start] SKIP_OPP_BUILD=1：跳过 0013 INT8 OPP 编译（仅校验补丁树）" >&2
       else
-        echo "[start] 编译 0013+0015 自定义 OPP（sparse_flash_mla_int8_kv;hc_pre;grouped_matmul_swiglu_quant_v2，首次约 2~4 min）-> $CUSTOM_OPP_INT8_DIR"
+        echo "[start] 编译 0013+0015+0018 自定义 OPP（sparse_flash_mla_int8_kv;hc_pre;grouped_matmul_swiglu_quant_v2;quant_lightning_indexer_v2;quant_lightning_indexer_v2_metadata，首次约 3~6 min）-> $CUSTOM_OPP_INT8_DIR"
         mkdir -p "$CUSTOM_OPP_INT8_DIR"
         docker run --rm --privileged --entrypoint bash \
           -e CMAKE_BUILD_PARALLEL_LEVEL="${OPP_BUILD_JOBS:-64}" \
@@ -610,7 +612,7 @@ if [ "$INT8_LONG_KV" = "1" ]; then
             mkdir -p /tmp/int8_build
             cp -a /src_csrc /tmp/int8_build/csrc
             cd /tmp/int8_build/csrc
-            ./build.sh --pkg --soc=ascend910b --ops="sparse_flash_mla_int8_kv;hc_pre;grouped_matmul_swiglu_quant_v2" --vendor_name=custom
+            ./build.sh --pkg --soc=ascend910b --ops="sparse_flash_mla_int8_kv;hc_pre;grouped_matmul_swiglu_quant_v2;quant_lightning_indexer_v2;quant_lightning_indexer_v2_metadata" --vendor_name=custom
             rm -rf /out/vendors
             ./build_out/cann-ops-transformer-custom_linux-aarch64.run --install-path=/out
             chmod -R a+rX /out

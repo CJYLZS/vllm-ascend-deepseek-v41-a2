@@ -1,0 +1,426 @@
+diff --git a/csrc/attention/quant_lightning_indexer_v2/op_host/quant_lightning_indexer_v2_tiling.cpp b/csrc/attention/quant_lightning_indexer_v2/op_host/quant_lightning_indexer_v2_tiling.cpp
+index eacba0c..dd11212 100644
+--- a/csrc/attention/quant_lightning_indexer_v2/op_host/quant_lightning_indexer_v2_tiling.cpp
++++ b/csrc/attention/quant_lightning_indexer_v2/op_host/quant_lightning_indexer_v2_tiling.cpp
+@@ -1921,30 +1921,27 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
+         // 临时存储Decode中间参数信息大小: 2(头/尾)*8(s1Base)*16(paramNum)*sizeof(int64_t)*24=48k
+         workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_DECODE_PARAM_NUM * V1_DECODE_PARAM_ELEM_SIZE * aicNum;
+     } else {
++        const uint32_t s1BaseSize = (tilingInfo->gSize == 32U && tilingInfo->sparseCount <= 1024U) ? 8U : S1_BASE_SIZE;
+         uint32_t mm1ResSize = M_BASE_SIZE * S2_BASE_SIZE;
+         workspaceSize += mm1ResSize * MM1_RES_ELEM_SIZE * DOUBLE_BUFFER * aicNum;
+         // W 区（AIV 写、AIC 读）：对应 kernel Init 的 weightWorkspaceGm，
+-        // 每核 BLOCK_CUBE × mBaseSize(=S1_BASE_SIZE×gSize) × 2(双缓冲) × 2B。
+-        // 此前 host 漏算该区，kernel 的 offset 累计比 host 大 8~16KB/核，尾部候选区会越界。
++        // 每核 BLOCK_CUBE × mBaseSize(=s1BaseSize×gSize) × 2(双缓冲) × 2B。
+         {
+             constexpr uint32_t BLOCK_CUBE = 16;
+             uint64_t weightMemSize = static_cast<uint64_t>(BLOCK_CUBE) *
+-                                     (static_cast<uint64_t>(S1_BASE_SIZE) * tilingInfo->gSize) * DOUBLE_BUFFER *
++                                     (static_cast<uint64_t>(s1BaseSize) * tilingInfo->gSize) * DOUBLE_BUFFER *
+                                      sizeof(uint16_t);
+             workspaceSize += weightMemSize * aicNum;
+         }
+         // Decode流程(LD)需要Workspace大小
+-        // 临时存储Decode中间结果大小: 2(头/尾)*8(s1Base)*2(idx/value)*2048(K)*sizeof(int32)*24=6M
+         workspaceSize +=
+-            V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * TOPK_MAX_SIZE * V1_RES_ELEM_SIZE * aicNum;
+-        // 临时存储Decode中间参数信息大小: 2(头/尾)*8(s1Base)*16(paramNum)*sizeof(int64_t)*24=48k
+-        workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_DECODE_PARAM_NUM * V1_DECODE_PARAM_ELEM_SIZE * aicNum;
+-        // mode=1（candidate source）+ LD：块级 topk 分段结果备份区（与上面位置级那项同构，
+-        // 但每行槽位宽 = 2 × candidate_topk_blocks 个 float，是位置级的 2 倍）
++            V1_DECODE_DATA_NUM * s1BaseSize * V1_RES_ELEM_TYPE * TOPK_MAX_SIZE * V1_RES_ELEM_SIZE * aicNum;
++        workspaceSize += V1_DECODE_DATA_NUM * s1BaseSize * V1_DECODE_PARAM_NUM * V1_DECODE_PARAM_ELEM_SIZE * aicNum;
++        // mode=1（candidate source）+ LD：块级 topk 分段结果备份区
+         if (tilingInfo->candidateMode == CANDIDATE_MODE_SOURCE) {
+             constexpr uint32_t CAND_TOPK_BLOCKS_MAX = 2048;       // 块级 topk 最大块数
+             uint64_t candPairWidth = 2ULL * CAND_TOPK_BLOCKS_MAX; // 每行 value+index 对宽 (float 个数)
+-            workspaceSize += V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * candPairWidth *
++            workspaceSize += V1_DECODE_DATA_NUM * s1BaseSize * V1_RES_ELEM_TYPE * candPairWidth *
+                              V1_RES_ELEM_SIZE * aicNum;
+         }
+         // D3a: 候选驱动 staging（mode=2 且传入 candidate_block_length 时）：
+@@ -1960,7 +1957,7 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
+             // D3b: 候选分数区（s1Base 行 × 32 tile × 512 float = 256KB/核；v4 按任务奇偶双缓冲 = 512KB/核）
+             constexpr uint32_t CAND_SCORE_TILES_MAX = 32; // ceil(2048 块 × 8 / 512)
+             constexpr uint32_t CAND_SCORE_DOUBLE_BUF = 2; // v4 跨任务延迟消费
+-            workspaceSize += static_cast<uint64_t>(aicNum) * CAND_SCORE_DOUBLE_BUF * S1_BASE_SIZE *
++            workspaceSize += static_cast<uint64_t>(aicNum) * CAND_SCORE_DOUBLE_BUF * s1BaseSize *
+                              CAND_SCORE_TILES_MAX * 256 * sizeof(float);
+             // v22: 候选 kscale 辅助区奇偶周期 2→4（X6 根因：produce 侧单 AIV 可越过对侧
+             // drain-read 覆写同 parity aux，score 区无此问题因 AIC 写被 READY 链拴住）。
+diff --git a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_kernel_arch22.h b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_kernel_arch22.h
+index 58a62d7..36bbe68 100644
+--- a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_kernel_arch22.h
++++ b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_kernel_arch22.h
+@@ -549,6 +549,15 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
+ 
+     if (metadata != nullptr) {
+         metadataGm.SetGlobalBuffer((__gm__ uint32_t *)metadata);
++        // Read adaptive s1BaseSize from unused metadata tail [1022]=magic, [1023]=s1BaseSize
++        if (constInfo.gSize == 32U && constInfo.sparseCount <= 1024U &&
++            metadataGm.GetValue(1022) == 0x53314238U) {
++            uint32_t dynS1 = metadataGm.GetValue(1023);
++            if (dynS1 == 4U || dynS1 == 8U) {
++                constInfo.s1BaseSize = dynS1;
++                constInfo.mBaseSize = constInfo.s1BaseSize * constInfo.gSize;
++            }
++        }
+         // 计算分核
+         SplitCore();
+     }
+diff --git a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_cube_arch22.h b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_cube_arch22.h
+index cac5e37..4877b49 100644
+--- a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_cube_arch22.h
++++ b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_cube_arch22.h
+@@ -286,9 +286,10 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ProcessQk(uint64_t s1gL0RealSize, ui
+             WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT + curKIdx);
+             const uint64_t s2Tail =
+                 runInfo.s2Idx * constInfo_.s2BaseSize + static_cast<uint64_t>(runInfo.actualSingleProcessSInnerSize);
++            // KeyNd2NzForPA natively loops across page boundaries via blockTable;
++            // the old same-page guard was dead code whenever kCacheBlockSize <= 128 (V4.1 uses 128/64).
+             prefetchNextK =
+                 mmInfo.s2L0RealSize == S2_BASIC_BLOCK_L0 &&
+-                ((myGmOffsetK % constInfo_.kCacheBlockSize) + 2 * S2_BASIC_BLOCK_L0 <= constInfo_.kCacheBlockSize) &&
+                 (myGmOffsetK + 2 * S2_BASIC_BLOCK_L0 <= s2Tail);
+             }
+         } else {
+diff --git a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
+index ee83e73..cf29f39 100644
+--- a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
++++ b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_service_vector_arch22.h
+@@ -1834,6 +1834,48 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
+ 
+     // LD输出S1方向偏移，保证2个Vector输出的内容连续
+     uint32_t ldS1Offset = ((blockId_ & 1) == 0) ? s1BaseSize_ / 2 - cuS1ProcNumPerAiv : 0;
++    // Hoist GetKeyScale + Cast once per ProcessVec1 call across all rows handled by this AIV.
++    // tmpBuf_ layout (64 KiB = 16384 float/i32):
++    //   [0..8192): sortBuff + tmpSortBuf (32 KiB)
++    //   [8192..10240): fullIdxUb (8 KiB)
++    //   [10240..12288): kScaleCachedUb (8 KiB)
++    //   [12288..12352): maskUb (256 B)
++    bool useCachedKScale = (cuS1ProcNumPerAiv > 1) && (constInfo_.candidateMode == CANDIDATE_MODE_OFF) &&
++                           (!constInfo_.useLocalVisibleLengths) && (constInfo_.sparseCount > 0);
++    LocalTensor<float> kScaleCachedUb;
++    int32_t maxCachedS2Len = 0;
++    if (useCachedKScale) {
++        int32_t tmpSeq = cuRealAcSeqIni;
++        int32_t tmpCnt = 0;
++        for (int r = 0; r < cuS1ProcNumPerAiv; r++) {
++            int32_t rowSeq = info.actS2Size;
++            if (constInfo_.dcpEnable && constInfo_.attenMaskFlag) {
++                int64_t scl = static_cast<int64_t>(info.causalGlobalLen) - static_cast<int64_t>(info.actS1Size) +
++                              static_cast<int64_t>(cuS1BeginIdxPerAiv + r) + 1;
++                uint32_t u = (scl <= 0) ? 0U : static_cast<uint32_t>(scl);
++                rowSeq = static_cast<int32_t>(QLIV2Common::CalcDcpVisibleLen(
++                    u, info.actS2Size, constInfo_.cpWorld, constInfo_.cpRank, constInfo_.cpInterleaveSize));
++            } else if (constInfo_.attenMaskFlag) {
++                tmpCnt += 1;
++                rowSeq = (tmpCnt + tmpSeq) / static_cast<int32_t>(constInfo_.cmpRatio);
++            }
++            int32_t rowS2 = cuBaseS2Idx + s2BaseSize_ >= rowSeq ? rowSeq - cuBaseS2Idx : s2BaseSize_;
++            if (rowSeq > 0 && rowS2 > maxCachedS2Len) {
++                maxCachedS2Len = rowS2;
++            }
++        }
++        if (maxCachedS2Len > 0) {
++            kScaleCachedUb = tmpBuf_.Get<float>()[10240];
++            LocalTensor<half> kScaleTmpHalf = tmpBuf_.Get<half>()[0];
++            SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
++            GetKeyScale(info, kScaleTmpHalf, info.bIdx, cuBaseS2Idx, maxCachedS2Len);
++            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
++            AscendC::Cast(kScaleCachedUb, kScaleTmpHalf, RoundMode::CAST_NONE, maxCachedS2Len);
++            PipeBarrier<PIPE_V>();
++        } else {
++            useCachedKScale = false;
++        }
++    }
+     for (int innerS1Idx = 0; innerS1Idx < cuS1ProcNumPerAiv; innerS1Idx++) {
+         if (constInfo_.dcpEnable && constInfo_.attenMaskFlag) {
+             // DCP (Decode Context Parallel, 解码上下文并行): mask_mode=3 时每行现算
+@@ -1865,10 +1907,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
+         if (cuRealAcSeq > 0 && cuS2Len > 0) {
+             int32_t cuS2LenVecAlign = AlignS2(cuS2Len);
+             LocalTensor<float> mmInUb = inQueue_.AllocTensor<float>();
+-            LocalTensor<float> kScaleUb = mmInUb[cuS2LenVecAlign];
+-            LocalTensor<half> kScaleTUb = kScaleUb.template ReinterpretCast<half>()[cuS2LenVecAlign];
+             AscendC::DataCopyPadExtParams<float> padParams{false, 0, 0, 0};
+-            AscendC::DataCopyPadExtParams<half> padTParams{false, 0, 0, 0};
+             AscendC::DataCopyExtParams copyInParams;
+             copyInParams.blockCount = 1;
+             copyInParams.blockLen = cuS2Len * sizeof(float);
+@@ -1876,13 +1915,22 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
+             copyInParams.dstStride = 0;
+             copyInParams.rsv = 0;
+             AscendC::DataCopyPad(mmInUb, mm1ResGm[mmGmOffset + innerS1Idx * s2BaseSize_], copyInParams, padParams);
+-            GetKeyScale(info, kScaleTUb, info.bIdx, cuBaseS2Idx, cuS2Len);
+-            inQueue_.EnQue<float>(mmInUb);
+-            mmInUb = inQueue_.DeQue<float>();
+-            AscendC::Cast(kScaleUb, kScaleTUb, RoundMode::CAST_NONE, cuS2Len);
+-            PipeBarrier<PIPE_V>();
+-            AscendC::Mul(mmInUb, mmInUb, kScaleUb, cuS2Len);
+-            PipeBarrier<PIPE_V>();
++            if (useCachedKScale) {
++                inQueue_.EnQue<float>(mmInUb);
++                mmInUb = inQueue_.DeQue<float>();
++                AscendC::Mul(mmInUb, mmInUb, kScaleCachedUb, cuS2Len);
++                PipeBarrier<PIPE_V>();
++            } else {
++                LocalTensor<float> kScaleUb = mmInUb[cuS2LenVecAlign];
++                LocalTensor<half> kScaleTUb = kScaleUb.template ReinterpretCast<half>()[cuS2LenVecAlign];
++                GetKeyScale(info, kScaleTUb, info.bIdx, cuBaseS2Idx, cuS2Len);
++                inQueue_.EnQue<float>(mmInUb);
++                mmInUb = inQueue_.DeQue<float>();
++                AscendC::Cast(kScaleUb, kScaleTUb, RoundMode::CAST_NONE, cuS2Len);
++                PipeBarrier<PIPE_V>();
++                AscendC::Mul(mmInUb, mmInUb, kScaleUb, cuS2Len);
++                PipeBarrier<PIPE_V>();
++            }
+             // mode=2 (use_candidate, R11 leak): 候选块外 score 降级 NEG_HUGE (S4a, 纯算术无 NaN);
+             // 仅降级排序资格、不取消入选资格 — 不足 topk 时候选外可达位置作为填充泄漏 (§1.6)
+             if (constInfo_.candidateMode == CANDIDATE_MODE_CONSUMER) {
+@@ -1896,43 +1944,116 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
+                 Add(mmInUb, mmInUb, pen, cuS2Len);
+                 PipeBarrier<PIPE_V>();
+             }
+-            LocalTensor<float> sortBuff = tmpBuf_.Get<float>();
+-            LocalTensor<float> sortScoreUb = sortBuff;
+-            LocalTensor<float> sortIndiceUb = sortBuff[cuS2LenVecAlign];
+-            PipeBarrier<PIPE_V>();
+-            Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), QLIV2ServiceVec::NEG_INF, cuS2LenVecAlign);
+-            PipeBarrier<PIPE_V>();
+-            Adds(sortScoreUb, mmInUb, 0.0f, cuS2Len);
+-            PipeBarrier<PIPE_V>();
+-            inQueue_.FreeTensor(mmInUb);
+-            LocalTensor<int32_t> sortIndiceUbInt = sortIndiceUb.template ReinterpretCast<int32_t>();
+-            // 无效数据索引填充为-1
+-            if (cuS2LenVecAlign != cuS2Len) {
+-                Duplicate(sortIndiceUbInt, -1, cuS2LenVecAlign);
+-                PipeBarrier<PIPE_V>();
+-            }
+-            Adds(sortIndiceUbInt, globalTopkIndice_, static_cast<int32_t>(cuBaseS2Idx), cuS2Len);
+-            PipeBarrier<PIPE_V>();
+-            // R11 (leak 语义, §1.6): 候选块外索引不再置 -1 —
+-            // 分数已在 S4a 降级 NEG_HUGE (仍高于 -inf: 不足 topk 时作为填充入选, 排候选内之后),
+-            // 索引保留真实位置号, 与模型 where(idxs < compress_lens, idxs + offset, -1) 等价:
+-            // 仅不可达位置 (score -inf 沉底 + 尾部 -1 填充) 输出 -1。
+-            // mode=1 (is_candidate_source): 块化 amax + pin + 块级排序归并 (S5a/S6a)
+-            if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
+-                ProcessCandBlockTopk(info, cuS1Idx, cuS2Len, cuS2LenVecAlign, cuRealAcSeq, innerS1Idx);
+-            }
+-            LocalTensor<float> tmpSortBuf = sortBuff[2 * cuS2LenVecAlign];
+-            QLIV2ServiceVec::SortAll(sortBuff, tmpSortBuf, cuS2LenVecAlign);
+-            PipeBarrier<PIPE_V>();
+-            if (constInfo_.useLocalVisibleLengths) {
+-                QLIV2ServiceVec::MergeSortVecCopy(globalTopkUb_[innerS1Idx * topkPairWidth_], topkWidth_,
+-                                                  sortBuff, cuS2LenVecAlign, tmpSortBuf, true);
+-            } else {
+-                QLIV2ServiceVec::MergeSort(globalTopkUb_[innerS1Idx * topkPairWidth_], topkWidth_, sortBuff,
+-                                           cuS2LenVecAlign, tmpSortBuf);
++
++            // Threshold-gated compaction before SortAll (exact for top-K set when > 512 elements exist).
++            // Only active in CANDIDATE_MODE_OFF (!useLocalVisibleLengths) on full aligned blocks after blockS2StartIdx_.
++            bool handledByCompact = false;
++            const int32_t kWidth = static_cast<int32_t>(constInfo_.sparseCount);
++            if (constInfo_.candidateMode == CANDIDATE_MODE_OFF && !constInfo_.useLocalVisibleLengths &&
++                info.s2Idx != blockS2StartIdx_ && cuS2Len == cuS2LenVecAlign && cuS2LenVecAlign > topkWidth_ &&
++                kWidth > 0 && kWidth <= topkWidth_) {
++                QLIV2ServiceVec::SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
++                float thresh = globalTopkUb_.GetValue(innerS1Idx * topkPairWidth_ + 2 * (kWidth - 1));
++                if (thresh > -3.4e38f) {
++                    LocalTensor<uint8_t> maskUb = tmpBuf_.Get<uint8_t>()[12288 * 4]; // offset 48 KiB
++                    AscendC::CompareScalar(maskUb, mmInUb, thresh, AscendC::CMPMODE::GT, cuS2LenVecAlign);
++                    PipeBarrier<PIPE_V>();
++                    LocalTensor<float> sortBuff = tmpBuf_.Get<float>();
++                    AscendC::Duplicate(sortBuff.template ReinterpretCast<int32_t>(), QLIV2ServiceVec::NEG_INF, topkWidth_);
++                    PipeBarrier<PIPE_V>();
++                    AscendC::GatherMaskParams gmParams;
++                    gmParams.src0BlockStride = 1;
++                    gmParams.repeatTimes = 1;
++                    gmParams.src0RepeatStride = 8;
++                    gmParams.src1RepeatStride = 0;
++                    uint64_t rsvdCnt = 0;
++                    AscendC::GatherMask(sortBuff, mmInUb, maskUb.template ReinterpretCast<uint32_t>(), true,
++                                        static_cast<uint32_t>(cuS2LenVecAlign), gmParams, rsvdCnt);
++                    PipeBarrier<PIPE_V>();
++                    if (rsvdCnt == 0) {
++                        inQueue_.FreeTensor(mmInUb);
++                        handledByCompact = true;
++                    } else if (rsvdCnt <= static_cast<uint64_t>(topkWidth_)) {
++                        int32_t paddedLen = 32;
++                        if (rsvdCnt > 384) {
++                            paddedLen = 512;
++                        } else if (rsvdCnt > 256) {
++                            paddedLen = 384;
++                        } else if (rsvdCnt > 128) {
++                            paddedLen = 256;
++                        } else if (rsvdCnt > 96) {
++                            paddedLen = 128;
++                        } else if (rsvdCnt > 64) {
++                            paddedLen = 96;
++                        } else if (rsvdCnt > 32) {
++                            paddedLen = 64;
++                        }
++
++                        LocalTensor<int32_t> fullIdxUb = tmpBuf_.Get<int32_t>()[8192];
++                        AscendC::Adds(fullIdxUb, globalTopkIndice_, static_cast<int32_t>(cuBaseS2Idx), cuS2LenVecAlign);
++                        LocalTensor<int32_t> compactIdxUb = sortBuff[paddedLen].template ReinterpretCast<int32_t>();
++                        AscendC::Duplicate(compactIdxUb, -1, paddedLen);
++                        PipeBarrier<PIPE_V>();
++                        uint64_t rsvdIdxCnt = 0;
++                        AscendC::GatherMask(compactIdxUb.template ReinterpretCast<uint32_t>(),
++                                            fullIdxUb.template ReinterpretCast<uint32_t>(),
++                                            maskUb.template ReinterpretCast<uint32_t>(), true,
++                                            static_cast<uint32_t>(cuS2LenVecAlign), gmParams, rsvdIdxCnt);
++                        inQueue_.FreeTensor(mmInUb);
++                        PipeBarrier<PIPE_V>();
++                        LocalTensor<float> tmpSortBuf = sortBuff[2 * paddedLen];
++                        QLIV2ServiceVec::SortAll(sortBuff, tmpSortBuf, paddedLen);
++                        PipeBarrier<PIPE_V>();
++                        QLIV2ServiceVec::MergeSort(globalTopkUb_[innerS1Idx * topkPairWidth_], topkWidth_, sortBuff,
++                                                   paddedLen, tmpSortBuf);
++                        PipeBarrier<PIPE_V>();
++                        handledByCompact = true;
++                    }
++                }
+             }
+ 
+-            PipeBarrier<PIPE_V>();
++            if (!handledByCompact) {
++                LocalTensor<float> sortBuff = tmpBuf_.Get<float>();
++                LocalTensor<float> sortScoreUb = sortBuff;
++                LocalTensor<float> sortIndiceUb = sortBuff[cuS2LenVecAlign];
++                if (cuS2LenVecAlign != cuS2Len) {
++                    Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), QLIV2ServiceVec::NEG_INF, cuS2LenVecAlign);
++                    PipeBarrier<PIPE_V>();
++                }
++                Adds(sortScoreUb, mmInUb, 0.0f, cuS2Len);
++                PipeBarrier<PIPE_V>();
++                inQueue_.FreeTensor(mmInUb);
++                LocalTensor<int32_t> sortIndiceUbInt = sortIndiceUb.template ReinterpretCast<int32_t>();
++                // 无效数据索引填充为-1
++                if (cuS2LenVecAlign != cuS2Len) {
++                    Duplicate(sortIndiceUbInt, -1, cuS2LenVecAlign);
++                    PipeBarrier<PIPE_V>();
++                }
++                Adds(sortIndiceUbInt, globalTopkIndice_, static_cast<int32_t>(cuBaseS2Idx), cuS2Len);
++                PipeBarrier<PIPE_V>();
++                // R11 (leak 语义, §1.6): 候选块外索引不再置 -1 —
++                // mode=1 (is_candidate_source): 块化 amax + pin + 块级排序归并 (S5a/S6a)
++                if (constInfo_.candidateMode == CANDIDATE_MODE_SOURCE) {
++                    ProcessCandBlockTopk(info, cuS1Idx, cuS2Len, cuS2LenVecAlign, cuRealAcSeq, innerS1Idx);
++                }
++                LocalTensor<float> tmpSortBuf = sortBuff[2 * cuS2LenVecAlign];
++                QLIV2ServiceVec::SortAll(sortBuff, tmpSortBuf, cuS2LenVecAlign);
++                PipeBarrier<PIPE_V>();
++                int32_t mergeSrcNum = (cuS2LenVecAlign < topkWidth_) ? cuS2LenVecAlign : topkWidth_;
++                // First block on this core writes straight to empty (-inf,-1) accumulator
++                if (info.s2Idx == blockS2StartIdx_ && constInfo_.candidateMode != CANDIDATE_MODE_SOURCE &&
++                    !constInfo_.useLocalVisibleLengths && cuS2LenVecAlign >= topkWidth_) {
++                    QLIV2ServiceVec::VecCopyExact(globalTopkUb_[innerS1Idx * topkPairWidth_], sortBuff,
++                                                  topkPairWidth_);
++                } else if (constInfo_.useLocalVisibleLengths) {
++                    QLIV2ServiceVec::MergeSortVecCopy(globalTopkUb_[innerS1Idx * topkPairWidth_], topkWidth_,
++                                                      sortBuff, mergeSrcNum, tmpSortBuf, true);
++                } else {
++                    QLIV2ServiceVec::MergeSort(globalTopkUb_[innerS1Idx * topkPairWidth_], topkWidth_, sortBuff,
++                                               mergeSrcNum, tmpSortBuf);
++                }
++                PipeBarrier<PIPE_V>();
++            }
+             bool isS2End = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq;
+             bool needCopyOutGm = blockS2StartIdx_ == 0 && isS2End;
+             // 中间结果保存
+diff --git a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_vector.h b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_vector.h
+index d14cf1d..12c16a7 100644
+--- a/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_vector.h
++++ b/csrc/attention/quant_lightning_indexer_v2/op_kernel/arch22/quant_lightning_indexer_v2_vector.h
+@@ -170,9 +170,7 @@ __aicore__ inline void SortAll(LocalTensor<float> &src, LocalTensor<float> &tmp,
+         // fence，后续读 src 的向量指令可能读到 stale 数据（同 MergeSortVecCopy 的教训）。
+         LocalTensor<int32_t> dstI = src.template ReinterpretCast<int32_t>();
+         LocalTensor<int32_t> srcI = tmp.template ReinterpretCast<int32_t>();
+-        for (int32_t off = 0; off < static_cast<int32_t>(logitsNum * VALUE_AND_INDEX_NUM); off += 64) {
+-            AscendC::Adds(dstI[off], srcI[off], 0, 64);
+-        }
++        AscendC::Adds(dstI, srcI, 0, static_cast<int32_t>(logitsNum * VALUE_AND_INDEX_NUM));
+         AscendC::PipeBarrier<PIPE_V>();
+     }
+ }
+@@ -202,9 +200,7 @@ __aicore__ inline void MergeSort(const LocalTensor<float> &mrgDst, int32_t mrgDs
+     LocalTensor<int32_t> dstI = mrgDst.template ReinterpretCast<int32_t>();
+     LocalTensor<int32_t> srcI = tmpTensor.template ReinterpretCast<int32_t>();
+     const int32_t copyNum = mrgDstNum * VALUE_AND_INDEX_NUM;
+-    for (int32_t off = 0; off < copyNum; off += 64) {
+-        AscendC::Adds(dstI[off], srcI[off], 0, 64);
+-    }
++    AscendC::Adds(dstI, srcI, 0, copyNum);
+     AscendC::PipeBarrier<PIPE_V>();
+ }
+ 
+@@ -271,9 +267,7 @@ __aicore__ inline void MergeSortVecCopy(const LocalTensor<float> &mrgDst, int32_
+     int32_t copyNum = mrgDstNum * VALUE_AND_INDEX_NUM;
+     LocalTensor<int32_t> dstI = mrgDst.template ReinterpretCast<int32_t>();
+     LocalTensor<int32_t> srcI = tmpTensor.template ReinterpretCast<int32_t>();
+-    for (int32_t off = 0; off < copyNum; off += 64) {
+-        AscendC::Adds(dstI[off], srcI[off], 0, 64);
+-    }
++    AscendC::Adds(dstI, srcI, 0, copyNum);
+     AscendC::PipeBarrier<PIPE_V>();
+ }
+ 
+@@ -286,9 +280,7 @@ __aicore__ inline void VecCopyExact(const LocalTensor<float> &dst, const LocalTe
+ {
+     LocalTensor<int32_t> dstI = dst.template ReinterpretCast<int32_t>();
+     LocalTensor<int32_t> srcI = src.template ReinterpretCast<int32_t>();
+-    for (int32_t off = 0; off < num; off += 64) {
+-        AscendC::Adds(dstI[off], srcI[off], 0, 64);
+-    }
++    AscendC::Adds(dstI, srcI, 0, num);
+     AscendC::PipeBarrier<PIPE_V>();
+ }
+ 
+diff --git a/csrc/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/quant_lightning_indexer_v2_metadata_aicpu.cpp b/csrc/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/quant_lightning_indexer_v2_metadata_aicpu.cpp
+index 17c7b13..cb0faba 100644
+--- a/csrc/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/quant_lightning_indexer_v2_metadata_aicpu.cpp
++++ b/csrc/attention/quant_lightning_indexer_v2_metadata/op_kernel_aicpu/quant_lightning_indexer_v2_metadata_aicpu.cpp
+@@ -393,6 +393,30 @@ void QuantLightningIndexerV2MetadataCpuKernel::CalcSplitInfo(SplitContext &split
+ {
+     // 计算每个batch的切分，统计是否为空batch，记录最后有效batch（每个batch的每个N2切分是一样的）
+     SplitInfo &splitInfo = splitContext.splitInfo;
++    // Pre-scan maxS2Size_ so 910B selects s1BaseSize=8 only for long contexts (>=16K)
++    // where halving HBM KV reads dominates; short contexts (<16K) keep s1BaseSize=4 for FD/LD balance.
++    uint32_t preMaxS2 = 0U;
++    for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(batchSize_); bIdx++) {
++        uint32_t s2Size = GetS2SeqSize(bIdx);
++        uint32_t eff = s2Size;
++        if (enableDcp_ != 0 && attentionMode_ != 0 && cpWorld_ > 0 && cpInterleaveSize_ > 0) {
++            uint32_t globalCausalLen = GetGlobalCausalLen(bIdx);
++            uint32_t localS2Len = static_cast<uint32_t>(GetRevertS2Size(bIdx));
++            eff = QLIV2Dcp::CalcDcpVisibleLen(globalCausalLen, localS2Len,
++                                              static_cast<uint32_t>(cpWorld_),
++                                              static_cast<uint32_t>(cpRank_),
++                                              static_cast<uint32_t>(cpInterleaveSize_));
++        }
++        preMaxS2 = std::max(preMaxS2, eff);
++    }
++    if (ProcessSocVersion() == ValidSocVersion::ASCEND910B &&
++        groupSize_ == 32U && static_cast<uint32_t>(topk_) <= 1024U && preMaxS2 >= 16384U) {
++        s1BaseSize_ = 8U;
++        mBaseSize_ = s1BaseSize_ * groupSize_;
++    } else if (ProcessSocVersion() == ValidSocVersion::ASCEND910B) {
++        s1BaseSize_ = 4U;
++        mBaseSize_ = s1BaseSize_ * groupSize_;
++    }
+     for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(batchSize_); bIdx++) {
+         uint32_t s1Size = GetS1SeqSize(bIdx);
+         uint32_t s2Size = GetS2SeqSize(bIdx);
+@@ -1070,6 +1094,9 @@ bool QuantLightningIndexerV2MetadataCpuKernel::GenMetadata(SplitResult &splitRes
+ {
+     optiling::detail::QliV2Metadata *metadataPtr = static_cast<optiling::detail::QliV2Metadata *>(metadata_->GetData());
+     *metadataPtr = {};
++    uint32_t *rawMeta = static_cast<uint32_t *>(metadata_->GetData());
++    rawMeta[1022] = 0x53314238U;
++    rawMeta[1023] = s1BaseSize_;
+     // LI Metadata Generate
+     for (size_t i = 0; i < aicCoreNum_; ++i) {
+         if (i >= splitRes.usedCoreNum) {
