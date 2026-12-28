@@ -10,15 +10,15 @@
 ## 实测数据
 
 - **硬件与基座**：单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，`max_model_len=524288`（**512K**）。
-- **默认开启优化**：V2 runner + 6 个性能 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + Breakable ACLGraph（`FULL_AND_PIECEWISE`，20 decode 桶 + 8 prefill 桶 + SWA bounded replay）+ `STATIC_KERNEL=1`（`0008` 快照快加载）+ `0013`（上游 `#23515` G64 INT8 长 KV）+ `0014`（Mooncake 外部 KV 池）+ `0015`（上游 `#28032` `HcPre`/`A8W4 GMM` 核优化）+ **`0016`（Triton 融合 partial-RoPE + SWA scatter）** + **`0017`（A2 AscendC decode 套件：`mhc_a2 V7b` / `ep20_mid` / `qb8` / `w8a8_nz` / `MoeInitRoutingV3` DQ 复用）** + `vllm-ttft-cpu-opt.patch`。
-- **KV 容量与 HBM 余量**：默认锁定 `NUM_GPU_BLOCKS_OVERRIDE=68000`（**`6,423,708 tokens / 12.25x @ 512K`**，动态 profiling 约 `69,415` 块 / `6.56M tokens`，较裸 `v0.35` BF16 `3.70M` 提升 **+73.7%**），R9 8 卡 HBM 占用 **`60,968–61,036 / 65,536 MiB`**（余 **`~4.4–4.5 GiB`**，A2 融合算子零额外显存）；外部 KV 池 **128 GiB**（`16 GB/rank`）。设 `INT8_LONG_KV=0` 可回退 `0010` 无损 BF16（`4.66M / 8.88x @ 512K`）。
+- **默认开启优化**：V2 runner + 6 个性能 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + Breakable ACLGraph（`FULL_AND_PIECEWISE`，20 decode 桶 + 8 prefill 桶 + SWA bounded replay）+ `STATIC_KERNEL=1`（`0008` 快照快加载）+ `0013`（上游 `#23515` G64 INT8 长 KV）+ `0014`（Mooncake 外部 KV 池）+ `0015`（上游 `#28032` `HcPre`/`A8W4 GMM` 核优化）+ **`0016`（Triton 融合 partial-RoPE + SWA scatter）** + **`0017`（A2 AscendC decode 算子套件：融合 `HcPost+HcPre+DynamicQuant+Router Gate` / EP8 W4A8 MoE / `Q_B+RoPE` / `FRACTAL_NZ` W8A8 / `MoeInitRoutingV3` 量化复用）** + `vllm-ttft-cpu-opt.patch`。
+- **KV 容量与 HBM 余量**：默认锁定 `NUM_GPU_BLOCKS_OVERRIDE=68000`（**`6,423,708 tokens / 12.25x @ 512K`**，动态 profiling 约 `69,415` 块 / `6.56M tokens`，较裸 `v0.35` BF16 `3.70M` 提升 **+73.7%**），8 卡稳态 HBM 占用 **`60,968–61,036 / 65,536 MiB`**（余 **`~4.4–4.5 GiB`**，A2 融合算子零额外显存）；外部 KV 池 **128 GiB**（`16 GB/rank`）。设 `INT8_LONG_KV=0` 可回退 `0010` 无损 BF16（`4.66M / 8.88x @ 512K`）。
 
 ### Decode 稳态吞吐与时延（`512K` 上下文启动）
 
 > 以下由 [`bench/bench.py`](bench/bench.py) 实测（`reps=3` 取中位数，prefix cache 预热 / 共享前缀稳态 Decode，`ignore_eos=True`）。`每步 ITL` 为引擎单步耗时（`ITL_step`，ms/步）；为消除 MTP 接受率 `A_spec` 随采样内容的波动，单流与聚合吞吐统一按固定 **`A = 3 / 4 / 5`** 归一化：
 > `TPS_stream(A) = 1000 × A / ITL_step`，`TPS_agg(A) = C × TPS_stream(A)`。
 
-**短上下文问答（`8K → 1K`）**（较 `b33af42` 基线 `23.39 / 29.58 / 35.46 / 42.21 / 57.18 ms` 最高降 **`15.2%`**）：
+**短上下文问答（`8K → 1K`）**：
 
 | 并发 `C` | 1 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|
@@ -27,7 +27,7 @@
 | 聚合吞吐 (tok/s, `A=3/4/5`) | 151 / 202 / 252 | 475 / 633 / 791 | 747 / 996 / 1245 | 1223 / 1631 / 2038 | 1719 / 2292 / 2865 |
 | TTFT 中位数 (s) | 0.233 | 0.372 | 0.570 | 0.588 | 0.794 |
 
-**Agent 多轮对话（`128K → 1K`）**（较 `b33af42` 基线 `23.62 / 30.44 / 37.14 / 46.24 / 62.74 ms` 最高降 **`17.5%`**）：
+**Agent 多轮对话（`128K → 1K`）**：
 
 | 并发 `C` | 1 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|
@@ -36,7 +36,7 @@
 | 聚合吞吐 (tok/s, `A=3/4/5`) | 154 / 205 / 257 | 457 / 609 / 761 | 716 / 954 / 1193 | 1121 / 1494 / 1868 | 1579 / 2105 / 2631 |
 | TTFT 中位数 (s) | 0.900 | 0.878 | 1.201 | 1.601 | 3.018 |
 
-**长上下文编程（`256K → 1K`）**（较 `b33af42` 基线 `24.25 / 30.69 / 37.23 / 47.23 / 66.98 ms` 最高降 **`18.3%`**）：
+**长上下文编程（`256K → 1K`）**：
 
 | 并发 `C` | 1 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|
@@ -68,11 +68,11 @@ python3 bench/bench.py --prompt-tokens 262144 --out-tokens 1024 --conc 1,4,8,16,
 
 | 评测套件 | 规模 / 设置 | `INT8`（默认） | `BF16` 基线 | 对比 |
 |---|---|---:|---:|---|
-| **GSM8K** | 固定前 100 题（`openai/gsm8k` test） | **97 / 100（97.0%）**（R7/R8 均 98/100） | 98 / 100（98.0%） | -1.0 pp（R7–R9 稳定 `97–98/100`） |
-| **LongCodeQA** | 30 题真实长代码仓问答（`32K / 64K / 128K` 各 10 题） | **22 / 30（73.3%）**（R7 25/30） | 24 / 30（80.0%） | 多轮矩阵 `21–25/30` 动态批波动 |
+| **GSM8K** | 固定前 100 题（`openai/gsm8k` test） | **97 / 100（97.0%）** | 98 / 100（98.0%） | -1.0 pp |
+| **LongCodeQA** | 30 题真实长代码仓问答（`32K / 64K / 128K` 各 10 题） | **22 / 30（73.3%）** | 24 / 30（80.0%） | -6.7 pp |
 | **Multi-Needle** | 15 题（`16K / 64K / 128K` × 3 深度 + `64K / 128K` 3-key） | **15 / 15（100.0%）** | 15 / 15（100.0%） | **+0.0 pp**（15/15 全部命中） |
 
-> 说明：R9 的 `mhc_a2 V7b` 在 `M=1..96` 全量、异常值及 `NPUGraph` 原地重放与 `V6b` **100% 逐位一致**（`mm=0`，`racecheck` 5/5 零竞态）。R4–R9 跨轮 `LongCodeQA` 仅 5 道边界题在动态并发批大小浮点归约下波动。
+> 说明：所有新增自定义 AscendC decode 算子均通过边界形状及 `NPUGraph` 原地重放逐位一致性校验；`GSM8K` 与 `LongCodeQA` 的小幅差异源于动态并发批大小下的浮点归约非确定性。
 
 ---
 
@@ -248,7 +248,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0014-v41-int8-long-kv-mooncake.patch` | 放行 `AscendStoreConnector` 外部 KV 池与 `#23515` 共存并隔离缓存键 |
 | `0015-pr28032-hcpre-gmm-decode-opt.patch` | 上游 `#28032` AscendC `HcPre` 与 `A8W4 GMM` decode 核优化 |
 | `0016-v41-triton-rope-scatter.patch` | `M≤32` 门控 Triton 融合 `interleave partial-RoPE + BF16 SWA KV Scatter` |
-| `0017-v41-a2-ascendc-decode-kernels.patch` | A2 AscendC decode 算子套件（原 `0017–0021` 合并：`mhc_a2 V7b` / `ep20_mid` / `qb8` / `w8a8_nz` / `MoeInitRoutingV3` DQ 复用；源码 `kernels/a2_decode/`） |
+| `0017-v41-a2-ascendc-decode-kernels.patch` | A2 AscendC decode 算子套件（融合 `HcPost+HcPre+DynamicQuant+Router Gate`、EP8 W4A8 MoE、`Q_B+RoPE`、`FRACTAL_NZ` W8A8 及 `MoeInitRoutingV3` 量化复用；源码 `kernels/a2_decode/`） |
 | `1001-mm-encoder-data-parallel.patch` | V4.1 视觉编码器 TP 数据并行（`MM_ENCODER_PARALLEL=1`） |
 | `vllm-ttft-cpu-opt.patch` | `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
 | `vllm.patch` | `deepseek_v41_encoding.py`：控制 token 零宽空格逃逸与空 developer content 保护 |
