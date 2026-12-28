@@ -178,6 +178,7 @@ __aicore__ inline void pc_issue_in(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,GM_ADDR POST,
     DataCopyPad(coeff[8], gm<float>(POST)[tg*4], DataCopyExtParams{1,16,0,0,0},
                 DataCopyPadExtParams<float>{false,0,0,0.f});
     DataCopy(coeff[16],gm<float>(COMB)[tg*16],16);
+    SetFlag<HardEvent::MTE2_S>(EV);
     DataCopy(raw,gm<B>(X)[xo],D);
     DataCopy(raw[D],gm<B>(R)[ro],rows);
     SetFlag<HardEvent::MTE2_V>(EV);
@@ -193,29 +194,37 @@ __aicore__ inline void pc_compute_out(GM_ADDR NEXT,GM_ADDR Y,GM_ADDR TMP,int tg,
     const BinaryRepeatParams bc{1,1,0,8,8,0};
     const DataCopyParams rows_out{4, D/16, 0, (H-D)/16};
     auto coeff = ub<float>(BASE + 0, 32);
-    auto scale = ub<float>(BASE + 256, 256);
     auto raw = ub<B>(BASE + 2048, 6*D);
     auto xf = ub<float>(BASE + 16384, 6*D);
     auto dst = ub<float>(BASE + 40960, 4*D);
-    auto p = ub<float>(BASE + 57344, 4*D);
     auto newr = ub<B>(BASE + 73728, 4*D);
     auto yf = ub<float>(BASE + 81920, D);
     auto yb = ub<B>(BASE + 86016, D);
 
     WaitFlag<HardEvent::MTE2_V>(EV);
-    Brcb(scale,coeff,4,{1,8});
     Cast(xf,raw,RoundMode::CAST_NONE,5*D);
+    WaitFlag<HardEvent::MTE2_S>(EV);
+    float c_pre[4], c_post[4], c_comb[16];
+    #pragma unroll
+    for(int i=0;i<4;++i) {
+        c_pre[i] = coeff.GetValue(i);
+        c_post[i] = coeff.GetValue(8 + i);
+    }
+    #pragma unroll
+    for(int i=0;i<16;++i) {
+        c_comb[i] = coeff.GetValue(16 + i);
+    }
+    SetFlag<HardEvent::S_MTE2>(EV);
     vbar();
     #pragma unroll
     for(int j=0;j<4;++j)
-        Mul(dst[j*D],xf,scale[(8+j)*8],64,D/64,bc);
+        Muls(dst[j*D],xf,c_post[j],D);
+    vbar();
     #pragma unroll
     for(int i=0;i<4;++i) {
         #pragma unroll
         for(int j=0;j<4;++j)
-            Mul(p[j*D],xf[(i+1)*D],scale[(16+4*i+j)*8],64,D/64,bc);
-        vbar();
-        Add(dst,dst,p,4*D);
+            Axpy(dst[j*D],xf[(i+1)*D],c_comb[4*i+j],D);
         vbar();
     }
     Cast(newr,dst,RoundMode::CAST_RINT,4*D);
@@ -228,11 +237,11 @@ __aicore__ inline void pc_compute_out(GM_ADDR NEXT,GM_ADDR Y,GM_ADDR TMP,int tg,
     SetFlag<HardEvent::V_MTE3>(EV);
     WaitFlag<HardEvent::V_MTE3>(EV);
     DataCopy(gm<float>(TMP)[rol],dst,DataCopyParams{4,D/8,0,(H-D)/8});
-    Mul(yf,dst,scale,64,D/64,bc);
+    Muls(yf,dst,c_pre[0],D);
     #pragma unroll
     for(int i=1;i<4;++i) {
         vbar();
-        MulAddDst(yf,dst[i*D],scale[i*8],static_cast<uint64_t>(64),D/64,bc);
+        Axpy(yf,dst[i*D],c_pre[i],D);
     }
     vbar();
     Cast(yb,yf,RoundMode::CAST_RINT,D);
@@ -264,10 +273,10 @@ __aicore__ inline void run_post_collapse_tiled(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,G
             const int nit = it + 40;
             const int ntg = t_base + nit / 5, nlane = nit % 5;
             if (bank == 0) {
-                if (pending1) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1); pending1 = false; }
+                if (pending1) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1); WaitFlag<HardEvent::S_MTE2>(EVENT_ID1); pending1 = false; }
                 pc_issue_in<1>(X,R,PRE,POST,COMB,ntg,nlane);
             } else {
-                if (pending0) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0); pending0 = false; }
+                if (pending0) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0); WaitFlag<HardEvent::S_MTE2>(EVENT_ID0); pending0 = false; }
                 pc_issue_in<0>(X,R,PRE,POST,COMB,ntg,nlane);
             }
         }
@@ -279,8 +288,8 @@ __aicore__ inline void run_post_collapse_tiled(GM_ADDR X,GM_ADDR R,GM_ADDR PRE,G
             pending1 = true;
         }
     }
-    if (pending0) WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
-    if (pending1) WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    if (pending0) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0); WaitFlag<HardEvent::S_MTE2>(EVENT_ID0); }
+    if (pending1) { WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1); WaitFlag<HardEvent::S_MTE2>(EVENT_ID1); }
 }
 
 __aicore__ inline void finish_tile(GM_ADDR TMP,GM_ADDR SQ,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE,
