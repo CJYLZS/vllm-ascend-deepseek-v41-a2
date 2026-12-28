@@ -1,8 +1,16 @@
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
-index d186ddee0..86d092a87 100644
+index 170a179..f64e55c 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
-@@ -1176,6 +1176,104 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
+@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
+ 
+ import regex as re
+ import torch
++import torch_npu
+ import vllm.envs as envs
+ from torch import nn
+ from transformers import PretrainedConfig
+@@ -1164,6 +1165,117 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
      return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
  
  
@@ -86,41 +94,63 @@ index d186ddee0..86d092a87 100644
 +    return all(t.is_contiguous() for t in args)
 +
 +
-+def _mhc_fused(layer, x, residual, mixes, projection, scale, base, norm):
++def _mhc_dq_enabled():
++    return os.environ.get("DSV41_OPT_MHC_FUSE_DQ", "0") == "1"
++
++
++def _mhc_fused(layer, x, residual, mixes, projection, scale, base, norm, *, emit_q=False):
 +    if not _mhc_ensure_loaded():
 +        return None
-+    out = torch.ops.lxr_mhc910_exact.forward(
-+        x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
-+        norm.weight, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++    use_q = emit_q and _mhc_dq_enabled() and hasattr(torch.ops.lxr_mhc910_exact, "forward_q")
++    if use_q:
++        out = torch.ops.lxr_mhc910_exact.forward_q(
++            x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
++            norm.weight, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++        nr, y, yq, ys, post, comb, pre = out[:7]
++        dq_entry = (y.data_ptr(), tuple(y.shape), yq, ys)
++    else:
++        out = torch.ops.lxr_mhc910_exact.forward(
++            x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
++            norm.weight, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++        nr, y, post, comb, pre = out[:5]
++        dq_entry = None
 +    st = _MHC_OPT_STATE
 +    st["fused"] += 1
 +    if st["fused"] == 1:
-+        _mhc_marker(f"mhc_fused_applied M={x.shape[0]}")
++        _mhc_marker(f"mhc_fused_applied M={x.shape[0]} q={int(use_q)}")
 +    if st["fused"] == 85:
 +        _mhc_marker("mhc_boundaries_per_step>=85")
 +    if st["fused"] == 170:
 +        _mhc_marker("mhc_boundaries_2steps>=170")
-+    nr, y, post, comb, pre = out[:5]
-+    return nr, y, MHCMixes(pre=pre, post=post, comb=comb)
++    return nr, y, MHCMixes(pre=pre, post=post, comb=comb), dq_entry
 +
 +
  class DeepseekV41DecoderLayer(nn.Module):
      """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
  
-@@ -1325,6 +1423,12 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1313,6 +1425,21 @@ class DeepseekV41DecoderLayer(nn.Module):
  
      def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
          norm = self.post_attention_layernorm
 +        if _mhc_handles(self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm):
-+            fused = _mhc_fused(self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm)
++            fused = _mhc_fused(
++                self, x, residual, attn_mixes, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm, emit_q=True
++            )
 +            if fused is not None:
-+                r2, y2, mixes2 = fused
-+                y2 = self.mlp(y2, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
++                r2, y2, mixes2, dq_entry = fused
++                prev_dq = getattr(torch_npu, "_lxr_mhc_dq_cache", None) if dq_entry is not None else None
++                if dq_entry is not None:
++                    torch_npu._lxr_mhc_dq_cache = dq_entry
++                try:
++                    y2 = self.mlp(y2, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
++                finally:
++                    if dq_entry is not None:
++                        torch_npu._lxr_mhc_dq_cache = prev_dq
 +                return r2, y2, mixes2
          if self._supports_deepgemm_mega_mhc(x, residual, norm):
              args = self._mega_mhc_args(
                  x,
-@@ -1365,7 +1469,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1353,7 +1480,17 @@ class DeepseekV41DecoderLayer(nn.Module):
      def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
          norm = self.input_layernorm
          # Engram must update the materialized residual before attention.
@@ -128,11 +158,47 @@ index d186ddee0..86d092a87 100644
 +        if self.engram is not None:
 +            return None
 +        if _mhc_handles(self, x, residual, ffn_mixes, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, norm):
-+            fused = _mhc_fused(self, x, residual, ffn_mixes, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, norm)
++            fused = _mhc_fused(
++                self, x, residual, ffn_mixes, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, norm, emit_q=True
++            )
 +            if fused is not None:
-+                r2, y2, mixes2 = fused
++                r2, y2, mixes2, dq_entry = fused
++                mhc_state._lxr_mhc_dq_cache = dq_entry
 +                return r2, (y2, mixes2)
 +        if not self._supports_deepgemm_mega_mhc(x, residual, norm):
              return None
          args = self._mega_mhc_args(
              x,
+@@ -1406,18 +1543,28 @@ class DeepseekV41DecoderLayer(nn.Module):
+         next_layer: DeepseekV41DecoderLayer | None = None,
+     ):
+         packed_qkv = None
++        dq_entry = None
+         if mhc_state is None or mhc_state.attention_inputs is None:
+             x, attn_mixes = self._prepare_attention_input(hidden_states, pre_mix)
+         else:
+             x, attn_mixes = mhc_state.attention_inputs
+             mhc_state.attention_inputs = None
+             packed_qkv, mhc_state.attention_qkv = mhc_state.attention_qkv, None
++            dq_entry = getattr(mhc_state, "_lxr_mhc_dq_cache", None)
++            mhc_state._lxr_mhc_dq_cache = None
+         if self.use_sequence_parallel:
+             x = sp_all_gather(x)[: positions.shape[0]]
+-        if packed_qkv is None:
+-            x = self.self_attn(positions, x, llama_4_scaling)
+-        else:
+-            x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
++        prev_dq = getattr(torch_npu, "_lxr_mhc_dq_cache", None) if dq_entry is not None else None
++        if dq_entry is not None:
++            torch_npu._lxr_mhc_dq_cache = dq_entry
++        try:
++            if packed_qkv is None:
++                x = self.self_attn(positions, x, llama_4_scaling)
++            else:
++                x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
++        finally:
++            if dq_entry is not None:
++                torch_npu._lxr_mhc_dq_cache = prev_dq
+         if self.use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
+             x = sp_reduce_scatter(x)
+         image_token_mask = mhc_state.image_token_mask if mhc_state is not None else None

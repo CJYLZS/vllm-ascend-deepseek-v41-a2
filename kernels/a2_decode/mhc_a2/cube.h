@@ -183,6 +183,108 @@ __aicore__ inline void project_tile(GM_ADDR XF, GM_ADDR PROJ, GM_ADDR SQ, int tc
     DataCopy(gm<float>(SQ)[bid*TILE_M*32 + row0*32],c[512],out);
 }
 
+
+// Double-buffered L1A row-tile pipeline for project_tile (P0a V5).
+// L1A uses two 64 KiB banks [0, 65536) and [65536, 131072) right below L1B (131072).
+// Prefetches row0+16 from GM into opposite L1A bank while AIC executes Mmad+Fixpipe.
+// Identical Mmad shapes/order/HF32 mode -> 100% bitwise exact vs project_tile.
+__aicore__ inline void issue_l1a_tile(GM_ADDR XF, int tc, int bid, int rt, int bank) {
+    const int row0 = rt * 16;
+    const int rows = (tc - row0 < 16) ? (tc - row0) : 16;
+    auto l1a = LocalTensor<float>(TPosition::A1, bank * 65536u, 16384);
+    auto x = gm<float>(XF)[row0 * K + bid * MIX_K];
+    Nd2NzParams p{};
+    p.ndNum = 1; p.nValue = rows; p.dValue = MIX_K; p.srcNdMatrixStride = 1;
+    p.srcDValue = K; p.dstNzC0Stride = 16; p.dstNzNStride = 1; p.dstNzMatrixStride = 1;
+    DataCopy(l1a, x, p);
+    if (bank == 0) SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+    else SetFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+}
+
+__aicore__ inline void project_tile_piped(GM_ADDR XF, GM_ADDR PROJ, GM_ADDR SQ, int tc,
+                                          int bid, bool first_tile_preload) {
+    auto l1b = LocalTensor<float>(TPosition::B1, 131072, 32768);
+    auto a = LocalTensor<float>(TPosition::A2, 0, 16384);
+    auto b = LocalTensor<float>(TPosition::B2, 0, 16384);
+    auto c = LocalTensor<float>(TPosition::CO1, 0, 768);
+
+    const int n_rt = (tc + 15) / 16;
+    if (n_rt <= 0) return;
+
+    LoadData2DParams ld{};
+    ld.startIndex = 0; ld.repeatTimes = 128; ld.srcStride = 1; ld.dstGap = 0;
+
+    // Ensure prior tile's M/MTE1/FIX work finished before touching L0A/L0B/L1A.
+    PipeBarrier<PIPE_ALL>();
+    issue_l1a_tile(XF, tc, bid, 0, 0);
+    if (n_rt > 1) issue_l1a_tile(XF, tc, bid, 1, 1);
+
+    for (int rt = 0; rt < n_rt; ++rt) {
+        const int bank = rt & 1;
+        const int row0 = rt * 16;
+        const int rows = (tc - row0 < 16) ? (tc - row0) : 16;
+        auto l1a = LocalTensor<float>(TPosition::A1, bank * 65536u, 16384);
+        const bool preload = first_tile_preload && (rt == 0);
+
+        if (rt > 0) {
+            // Drain previous row-tile's FIX read of c & M read of L0A/L0B.
+            fence<HardEvent::FIX_M>();
+            fence<HardEvent::M_MTE1>();
+        }
+        if (bank == 0) WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
+        else WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID1);
+
+        LoadData(a, l1a, ld);
+        // After LoadData reads l1a into L0A (for both HF32 and sq reuse below!),
+        // keep l1a intact until sq's LoadData(b, l1a, ld) finishes.
+        SetHF32TransMode(1);
+        SetHF32Mode(1);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (i > 0) fence<HardEvent::M_MTE1>();
+            if (!preload || i > 0) LoadData(b, l1b[i * 16384], ld);
+            fence<HardEvent::MTE1_M>();
+            MmadParams mm;
+            mm.m = 16; mm.n = 24; mm.k = 512;
+            mm.cmatrixInitVal = (i == 0);
+            mm.cmatrixSource = false;
+            mm.unitFlag = 0;
+            Mmad(c, a[i * 8192], b, mm);
+        }
+        SetHF32Mode(0);
+        fence<HardEvent::M_MTE1>();
+        LoadData(b, l1a, ld);
+        // l1a is fully read by MTE1 now; release bank for rt+2 prefetch.
+        if (rt + 2 < n_rt) {
+            if (bank == 0) SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+            else SetFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
+        }
+        fence<HardEvent::MTE1_M>();
+        {
+            MmadParams mm;
+            mm.m = 16; mm.n = 16; mm.k = 1024;
+            mm.cmatrixInitVal = true;
+            mm.cmatrixSource = false;
+            mm.unitFlag = 0;
+            Mmad(c[512], a, b, mm);
+        }
+        fence<HardEvent::M_FIX>();
+        DataCopyCO12DstParams out{};
+        out.nSize = 24; out.mSize = rows; out.quantPre = QuantMode_t::NoQuant;
+        out.nz2ndEn = true; out.dstStride = 32; out.srcStride = 16;
+        out.unitFlag = 0;
+        SetFixpipeNz2ndFlag(1, 1, 1);
+        DataCopy(gm<float>(PROJ)[bid * TILE_M * 32 + row0 * 32], c, out);
+        out.nSize = 16;
+        DataCopy(gm<float>(SQ)[bid * TILE_M * 32 + row0 * 32], c[512], out);
+        if (rt + 2 < n_rt) {
+            if (bank == 0) WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID0);
+            else WaitFlag<HardEvent::MTE1_MTE2>(EVENT_ID1);
+            issue_l1a_tile(XF, tc, bid, rt + 2, bank);
+        }
+    }
+}
+
 __aicore__ inline void cube_dispatch(GM_ADDR tmp, GM_ADDR w, int n, int projection, bool preload=false) {
     if(preload && projection==4) { project<512,true,1024,true,true>(tmp,n); return; }
     switch (projection) {

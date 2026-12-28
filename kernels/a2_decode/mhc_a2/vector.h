@@ -106,8 +106,10 @@ __aicore__ inline void finish(GM_ADDR TMP,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE
 // mode=1 CANN half-interval reduction and scalar sqrt
 // mode=2 legacy 80 lanes -> 10 -> 1 for diagnostics
 // mode=3 vector reciprocal with scalar extraction for Muls
+template<bool EMIT_QUANT=false>
 __aicore__ inline void normalize(GM_ADDR X,GM_ADDR Y,GM_ADDR GAMMA,GM_ADDR STATS,
-                                int t,float eps,int mode,bool prefetched=false) {
+                                int t,float eps,int mode,bool prefetched=false,
+                                GM_ADDR YQ=nullptr,GM_ADDR YS=nullptr) {
     auto yb=ub<B>(0,H);
     auto gb=ub<B>(12288,H);
     auto yf=ub<float>(24576,H);
@@ -157,6 +159,34 @@ __aicore__ inline void normalize(GM_ADDR X,GM_ADDR Y,GM_ADDR GAMMA,GM_ADDR STATS
     fence<HardEvent::V_MTE3>();
     DataCopy(gm<B>(Y)[t*H],yb,H);
     if(STATS!=nullptr) DataCopy(gm<float>(STATS)[t*8],rm[128],8);
+    if constexpr(EMIT_QUANT) {
+        // Re-read yb (already rounded to BF16) to match npu_dynamic_quant(y_bf16).
+        // Pure RAR on yb overlaps DataCopy(Y, yb) above!
+        auto yh = ub<half>(102400, H);
+        auto yq = ub<int8_t>(114688, H);
+        Cast(yf, yb, RoundMode::CAST_NONE, H); vbar();
+        Abs(sq, yf, H); vbar();
+        Max(sq, sq, sq[4096], 1024); vbar();
+        #pragma unroll
+        for(int halfdim=2048; halfdim>=64; halfdim/=2) {
+            Max(sq, sq, sq[halfdim], halfdim); vbar();
+        }
+        WholeReduceMax(rm[96], sq, 64, 1, 0, 1, 0, ReduceOrder::ORDER_ONLY_VALUE); vbar();
+        fence<HardEvent::V_S>();
+        const float amax = rm.GetValue(96);
+        const float scale = (amax > 0.f) ? (amax / 127.0f) : 1.0f;
+        const float inv = (amax > 0.f) ? (127.0f / amax) : 0.0f;
+        Muls(yf, yf, inv, H); vbar();
+        Mins(yf, yf, 127.0f, H); vbar();
+        Maxs(yf, yf, -127.0f, H); vbar();
+        Cast(yh, yf, RoundMode::CAST_RINT, H); vbar();
+        Cast(yq, yh, RoundMode::CAST_RINT, H);
+        rm.SetValue(136, scale);
+        fence<HardEvent::S_MTE3>();
+        fence<HardEvent::V_MTE3>();
+        DataCopy(gm<int8_t>(YQ)[t*H], yq, H);
+        DataCopyPad(gm<float>(YS)[t], rm[136], DataCopyExtParams{1, 4, 0, 0, 0});
+    }
 }
 
 // ---- Stage 2 tiled variants (M>6). Bodies mirror the M<=6 fast path exactly;
@@ -231,7 +261,7 @@ __aicore__ inline void pc_compute_out(GM_ADDR NEXT,GM_ADDR Y,GM_ADDR TMP,int tg,
     SetFlag<HardEvent::V_MTE3>(EV);
     WaitFlag<HardEvent::V_MTE3>(EV);
     DataCopy(gm<B>(NEXT)[ro],newr,rows_out);
-    vbar();
+    // RAR on newr overlaps MTE3 store of NEXT above (no vbar needed).
     Cast(dst,newr,RoundMode::CAST_NONE,4*D);
     vbar();
     SetFlag<HardEvent::V_MTE3>(EV);
