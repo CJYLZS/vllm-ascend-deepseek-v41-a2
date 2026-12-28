@@ -1,21 +1,93 @@
 # Consolidated A2 AscendC decode kernel hooks & DQ-reuse patch (L3 local-only).
-# Merged from 0017–0021 (zero functional change; byte-identical patched tree):
-#   - 0017: mhc_a2 V6b fused HcPost+HcPre + DynamicQuant + Router Gate BF16->FP32
+# Merged from 0017–0021 (zero functional change; byte-identical patched tree),
+# plus validated w8a8_nz shared_down (M=49..192) and AscendC rope_scatter_a2:
+#   - 0017: mhc_a2 V7b fused HcPost+HcPre + DynamicQuant + Router Gate BF16->FP32
 #           (vllm_ascend/models/deepseek_v41/model.py; DSV41_OPT_MHC*)
 #   - 0018: ep20_mid EP8 W4A8 NZ-direct MoE, T<=48
 #           (vllm_ascend/quantization/methods/w4a8/w4a8.py; DSV41_OPT_EP8_*)
-#   - 0019: qb8 fused Q_B W8A8 + partial-RoPE + DSV41_OPT_ROPE_* compat shim
+#   - 0019: qb8 fused Q_B W8A8 + partial-RoPE + AscendC rope_scatter_a2 (1<=M<=192)
+#           + DSV41_OPT_ROPE_* compat shim
 #           (vllm_ascend/attention/dsa_v41.py; DSV41_OPT_QB8*, DSV41_OPT_ROPE_*)
-#   - 0020: lx_w8a8_nz native FRACTAL_NZ zero-HBM W8A8 linear + _patched_dq hook
+#   - 0020: lx_w8a8_nz native FRACTAL_NZ zero-HBM W8A8 linear + shared_down sd96
+#           (M=49..192) + _patched_dq hook
 #           (vllm_ascend/quantization/methods/w4a8/w4a8.py; DSV41_OPT_W8A8_NZ*, DSV41_OPT_W8NZ_*)
 #   - 0021: MoeInitRoutingV3 reuse mhc_a2 (yq, ys) via torch_npu._lxr_mhc_dq_cache
 #           (vllm_ascend/ops/fused_moe/token_dispatcher.py; DSV41_OPT_MOE_INIT_REUSE_DQ)
 # Kernel sources live in kernels/a2_decode/ (compiled & cached by start-server.sh).
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index bca152dd4..f305024e7 100644
+index bca152dd4..098dc8e3f 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
-@@ -224,6 +224,251 @@ def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bo
+@@ -150,6 +150,68 @@ else:
+ def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bool:
+     """Fused interleave-RoPE + BF16 SWA scatter. Returns True iff cache written."""
+     global _ROPE_SCATTER_WARMED
++    if _DSV41_OPT_ROPE_SCATTER_A2 and not _ROPE_SCATTER_A2_BROKEN:
++        _opt_flush()
++        _a2_op = _rope_scatter_a2_get_op()
++        _a2_state = _opt_state(owner) if owner is not None else None
++        if _a2_op is not None and not (_a2_state is not None and _a2_state.get("a2_rope_static") is False):
++            try:
++                _m = int(kv_normed.shape[0])
++                if 1 <= _m <= min(_V41_TRITON_ROPE_MAX_M, 192) and cos is not None and sin is not None:
++                    if not (_a2_state is not None and _a2_state.get("a2_rope_static") is True):
++                        if getattr(attn, "packed_cache_ops", None) is not None:
++                            _opt_note("rope_scatter_a2_fallback:packed_cache_ops")
++                            if _a2_state is not None:
++                                _a2_state["a2_rope_static"] = False
++                        elif (
++                            kv_normed.dtype != torch.bfloat16
++                            or kv_normed.dim() != 2
++                            or kv_normed.shape[1] != 512
++                            or kv_normed.stride(1) != 1
++                        ):
++                            _opt_note("rope_scatter_a2_fallback:kv")
++                            if _a2_state is not None:
++                                _a2_state["a2_rope_static"] = False
++                        else:
++                            _c = attn.dsa_attn.swa_cache_layer.kv_cache.squeeze(-2)
++                            if (
++                                _c.dtype != torch.bfloat16
++                                or _c.dim() != 3
++                                or _c.shape[2] != 512
++                                or _c.stride(1) != 512
++                                or _c.stride(2) != 1
++                            ):
++                                _opt_note("rope_scatter_a2_fallback:cache")
++                                if _a2_state is not None:
++                                    _a2_state["a2_rope_static"] = False
++                            elif _a2_state is not None:
++                                _a2_state["a2_rope_static"] = True
++                    if not (_a2_state is not None and _a2_state.get("a2_rope_static") is False):
++                        _coords = swa_metadata.slot_mapping
++                        if (
++                            _coords is not None
++                            and _coords.dim() == 2
++                            and _coords.shape[1] == 2
++                            and _coords.shape[0] >= _m
++                            and _coords.dtype == torch.int32
++                            and _coords.stride(0) == 2
++                            and _coords.stride(1) == 1
++                        ):
++                            _cos2 = cos.reshape(_m, 64)
++                            _sin2 = sin.reshape(_m, 64)
++                            if (
++                                _cos2.dtype == _sin2.dtype
++                                and _cos2.dtype in (torch.bfloat16, torch.float32)
++                                and _cos2.stride(1) == 1
++                                and _sin2.stride(1) == 1
++                            ):
++                                _cache = attn.dsa_attn.swa_cache_layer.kv_cache.squeeze(-2)
++                                _a2_op(kv_normed, _cos2, _sin2, _coords[:_m], _cache)
++                                _opt_note(f"rope_scatter_a2_applied:M={_m}")
++                                return True
++            except Exception as _a2_exc:  # noqa: BLE001
++                _opt_note(f"rope_scatter_a2_err:{type(_a2_exc).__name__}")
++                return False
+     if not _V41_TRITON_ROPE_SCATTER or not _TRITON_ROPE_OK:
+         return False
+     state = owner.__dict__.setdefault("_dsv41_rope_scatter_state", {}) if owner is not None else None
+@@ -224,6 +286,303 @@ def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bo
          return False
  
  
@@ -34,23 +106,39 @@ index bca152dd4..f305024e7 100644
 +# override, legacy /workspace/qkv_a2_build fallback). Every hook is
 +# env-gated and falls back to production wq_b + rotary (fail-safe).
 +_OPT_NOTES: set[str] = set()
++_OPT_PENDING: set[str] = set()
 +
 +
 +def _opt_note(key: str) -> None:
-+    """Record a one-time-per-process R2 marker (best-effort)."""
++    """Record a one-time-per-process A2 marker (capture-safe)."""
 +    if key in _OPT_NOTES:
 +        return
-+    _OPT_NOTES.add(key)
 +    try:
 +        if torch.npu.is_current_stream_capturing():
++            _OPT_PENDING.add(key)
 +            return
 +    except Exception:  # noqa: BLE001
 +        pass
++    _OPT_NOTES.add(key)
 +    try:
 +        with open("/workspace/logs/dsv41_opt_markers.log", "a", encoding="utf-8") as fh:
 +            fh.write(f"{key}\n")
 +    except Exception:  # noqa: BLE001
 +        pass
++
++
++def _opt_flush() -> None:
++    if not _OPT_PENDING:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return
++    except Exception:  # noqa: BLE001
++        pass
++    keys = list(_OPT_PENDING)
++    _OPT_PENDING.clear()
++    for key in keys:
++        _opt_note(key)
 +
 +
 +def _opt_state(owner) -> dict:
@@ -75,6 +163,42 @@ index bca152dd4..f305024e7 100644
 +        _V41_TRITON_ROPE_MAX_M = int(_DSV41_ROPE_MAX_M_RAW)
 +    except Exception:  # noqa: BLE001
 +        pass
++
++# AscendC 40-AIV fused interleave-RoPE + BF16 SWA KV scatter (1<=M<=192,
++# ACLGraph-safe OpCommand). Falls back to 0016 Triton / production when off or
++# ineligible. .so searched at /workspace/a2_decode_kernels/rope_scatter_a2/
++# (DSV41_OPT_ROPE_SCATTER_A2_SO override, legacy /workspace/rope_scatter_a2_build).
++_DSV41_OPT_ROPE_SCATTER_A2 = os.environ.get("DSV41_OPT_ROPE_SCATTER_A2", "0") == "1"
++_ROPE_SCATTER_A2_INSTALLED = False
++_ROPE_SCATTER_A2_BROKEN = False
++_ROPE_SCATTER_A2_OP = None
++
++
++def _rope_scatter_a2_get_op():
++    global _ROPE_SCATTER_A2_INSTALLED, _ROPE_SCATTER_A2_BROKEN, _ROPE_SCATTER_A2_OP
++    if _ROPE_SCATTER_A2_BROKEN:
++        return None
++    if _ROPE_SCATTER_A2_INSTALLED:
++        return _ROPE_SCATTER_A2_OP
++    _ROPE_SCATTER_A2_INSTALLED = True
++    _cands = []
++    _env_so = os.environ.get("DSV41_OPT_ROPE_SCATTER_A2_SO")
++    if _env_so:
++        _cands.append(_env_so)
++    _cands.append("/workspace/a2_decode_kernels/rope_scatter_a2/lx_rope_scatter.so")
++    _cands.append("/workspace/rope_scatter_a2_build/lx_rope_scatter.so")
++    for _cand in _cands:
++        if os.path.isfile(_cand):
++            try:
++                torch.ops.load_library(_cand)
++                _ROPE_SCATTER_A2_OP = torch.ops.lxr_rope_scatter.run
++                _opt_note("rope_scatter_a2_lib_loaded")
++                return _ROPE_SCATTER_A2_OP
++            except Exception as _exc:  # noqa: BLE001
++                _opt_note(f"rope_scatter_a2_fallback:load:{type(_exc).__name__}")
++    _ROPE_SCATTER_A2_BROKEN = True
++    _opt_note("rope_scatter_a2_fallback:no_so")
++    return None
 +
 +
 +_DSV41_OPT_QB8 = os.environ.get("DSV41_OPT_QB8") == "1"
@@ -267,7 +391,7 @@ index bca152dd4..f305024e7 100644
  @eager_break_during_capture
  def dsa_v41_forward(
      hidden_states: torch.Tensor,
-@@ -605,6 +850,18 @@ class AscendDSAV41Impl:
+@@ -605,6 +964,18 @@ class AscendDSAV41Impl:
  
      @staticmethod
      def _apply_rotary(attn, value, cos, sin, *, inverse=False):
@@ -286,7 +410,7 @@ index bca152dd4..f305024e7 100644
          return DeviceOperator.apply_partial_rotary_inplace(
              value, cos, sin, start=attn.nope_head_dim, end=attn.head_dim, inverse=inverse
          )
-@@ -699,7 +956,9 @@ class AscendDSAV41Impl:
+@@ -699,7 +1070,9 @@ class AscendDSAV41Impl:
                      qr = projection.quantize(qr)
                      q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                  else:
@@ -297,7 +421,7 @@ index bca152dd4..f305024e7 100644
                  kv_written = (
                      start_swa_cache_write is None
                      and _rope_scatter_swa(
-@@ -875,7 +1134,8 @@ class AscendDSAV41Impl:
+@@ -875,7 +1248,8 @@ class AscendDSAV41Impl:
                      finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
                  elif not write_cache_on_main:
                      self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
@@ -633,7 +757,7 @@ index 7768aed9c..941ba2185 100644
          # dispatch_with_quant is on but got a None dynamic_scale.
          if with_quant and dynamic_scale is None:
 diff --git a/vllm_ascend/quantization/methods/w4a8/w4a8.py b/vllm_ascend/quantization/methods/w4a8/w4a8.py
-index 526005ce5..63cc6a6e8 100644
+index 526005ce5..56d0a80d1 100644
 --- a/vllm_ascend/quantization/methods/w4a8/w4a8.py
 +++ b/vllm_ascend/quantization/methods/w4a8/w4a8.py
 @@ -744,3 +744,431 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
@@ -923,7 +1047,7 @@ index 526005ce5..63cc6a6e8 100644
 +    (5120, 1280): ("wq_a", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_WQA_MAX_M", "48")), "bf16"),
 +    (5120, 512):  ("wkv", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_WKV_MAX_M", "16")), "bf16"),
 +    (5120, 576):  ("shared_gate_up", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_SGU_MAX_M", "48")), "i32"),
-+    (288, 5120):  ("shared_down", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_SD_MAX_M", "48")), "bf16"),
++    (288, 5120):  ("shared_down", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_SD_MAX_M", "192")), "bf16"),
 +    (1280, 4096): ("indexer_wq_b", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_IQB_MAX_M", "48")), "bf16"),
 +}
 +_W8NZ_GLOBAL_MAX_M = max(v[1] for v in _W8NZ_SPECS.values())

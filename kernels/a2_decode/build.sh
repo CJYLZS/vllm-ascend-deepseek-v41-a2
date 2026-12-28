@@ -4,14 +4,15 @@
 #   ep8_a2  EP8 W4A8 MoE, 20-block grid ("ep20", T<=48) -> ep8_a2/{libep20,ep20_op}.so
 #   qkv_a2  Q_B W8A8 + partial RoPE ("qb8", mode 6) -> qkv_a2/{libqkv910_kernel,qkv910}.so
 #   w8a8_nz native FRACTAL_NZ zero-HBM W8A8 linear  -> w8a8_nz/{liblx_w8a8_nz_kernel,lx_w8a8_nz}.so
+#   rope_scatter_a2 fused interleave-RoPE + SWA KV scatter -> rope_scatter_a2/{liblx_rope_scatter_kernel,lx_rope_scatter}.so
 #
 # Runs INSIDE the v0.35.0rc1 image (quay.nju.edu.cn/ascend/vllm-ascend:v0.35.0rc1);
 # start-server.sh invokes it in a one-shot container and caches the outputs
 # under $SRC_DIR/a2_decode_kernels/ (sha256 stamp in .build-hash).
 #
 # Usage: bash build.sh [OUT_DIR]     (default /workspace/a2_decode_kernels_out)
-#   OUT_DIR/{mhc_a2,ep8_a2,qkv_a2,w8a8_nz} receive the .so files.
-#   A2_ONLY=mhc|ep20|qb8|w8a8_nz limits the build to one kernel (debug/smoke).
+#   OUT_DIR/{mhc_a2,ep8_a2,qkv_a2,w8a8_nz,rope_scatter_a2} receive the .so files.
+#   A2_ONLY=mhc|ep20|qb8|w8a8_nz|rope_scatter limits the build to one kernel (debug/smoke).
 #   HC=<dir> overrides hc_pre header dir (default below).
 #
 # Prerequisite: the patched (or image) vllm-ascend tree mounted at
@@ -25,7 +26,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-/workspace/a2_decode_kernels_out}"
 ARCH="${A2_ARCH:-dav-2201}"
 ONLY="${A2_ONLY:-all}"
-mkdir -p "$OUT/mhc_a2" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz"
+mkdir -p "$OUT/mhc_a2" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz" "$OUT/rope_scatter_a2"
 
 WORK="$(mktemp -d /tmp/a2_decode_build.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -134,13 +135,28 @@ build_w8a8_nz() {
   echo "[build] OK w8a8_nz -> $o/lx_w8a8_nz.so"
 }
 
+build_rope_scatter() {
+  local r="$SRC/rope_scatter_a2" o="$OUT/rope_scatter_a2"
+  echo "[build] bisheng rope_scatter_a2 kernel (dav-2201)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared \
+    -I"$ASC_INC" -I"$ASCEND_HOME_PATH/include" \
+    "$r/lx_rope_scatter.asc" \
+    -o "$o/liblx_rope_scatter_kernel.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  echo "[build] g++ rope_scatter_a2 binding -> lx_rope_scatter.so"
+  g++ -fPIC -O2 -std=c++20 -c "$r/binding.cpp" -o "$WORK/lx_rope_scatter_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/lx_rope_scatter.so" "$WORK/lx_rope_scatter_binding.o" -L"$o" -llx_rope_scatter_kernel \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK rope_scatter_a2 -> $o/lx_rope_scatter.so"
+}
+
 case "$ONLY" in
-  all)     build_mhc; build_ep20; build_qb8; build_w8a8_nz ;;
+  all)     build_mhc; build_ep20; build_qb8; build_w8a8_nz; build_rope_scatter ;;
   mhc)     build_mhc ;;
   ep20)    build_ep20 ;;
   qb8)     build_qb8 ;;
   w8a8_nz) build_w8a8_nz ;;
-  *) echo "FATAL: A2_ONLY=$ONLY (应为 all|mhc|ep20|qb8|w8a8_nz)" >&2; exit 2 ;;
+  rope_scatter) build_rope_scatter ;;
+  *) echo "FATAL: A2_ONLY=$ONLY (应为 all|mhc|ep20|qb8|w8a8_nz|rope_scatter)" >&2; exit 2 ;;
 esac
 
 echo "[build] ALL OK (only=$ONLY arch=$ARCH)"

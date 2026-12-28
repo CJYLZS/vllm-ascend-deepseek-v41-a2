@@ -164,7 +164,7 @@ FORCE=1 bash start-server.sh
 | `TRITON_CACHE_DIR` / `NUMBA_CACHE_DIR` | `$CACHE_DIR/{triton,numba}` | Triton / Numba JIT 持久化缓存 |
 | `STATIC_KERNEL_CACHE_DIR` / `STATIC_KERNEL_INSTALL_CACHE_DIR` | `$CACHE_DIR/static_kernel_{compile_outputs,install_cache}` | 静态算子 `.run` 缓存与预安装快照目录（`VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD=1`、`OP_CACHE=1`、`JOBS=96`） |
 | `CUSTOM_OPP_INT8KV_DIR` | `$SRC_DIR/custom_opp_int8kv` | `0013` / `0015` 自定义 AscendC OPP 缓存目录 |
-| `A2_ASCENDC_KERNELS` | `1` | 启用 `0017` A2 AscendC decode 算子套件（首次自动编译并按 sha256 缓存至 `$SRC_DIR/a2_decode_kernels`）；设 `0` 一键回退原生算子，排查问题时亦可通过 `DSV41_OPT_{MHC,EP8_MOE,QB8,W8A8_NZ,MOE_INIT_REUSE_DQ}=0` 单独关闭任一算子 |
+| `A2_ASCENDC_KERNELS` | `1` | 启用 `0017` A2 AscendC decode 算子套件（首次自动编译并按 sha256 缓存至 `$SRC_DIR/a2_decode_kernels`）；设 `0` 一键回退原生算子，排查问题时亦可通过 `DSV41_OPT_{MHC,EP8_MOE,QB8,W8A8_NZ,ROPE_SCATTER_A2,MOE_INIT_REUSE_DQ}=0` 单独关闭任一算子（`DSV41_OPT_W8NZ_SD_MAX_M=48` 可将 `shared_down` 恢复至 `M<=48`，`DSV41_OPT_ROPE_MAX_M=32` 可收紧 RoPE+Scatter 门限） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` / `KV_DRAM_GB` / `KV_HUGEPAGES` | `0` / `16` / `auto` | Memcache 外部 KV 池（默认每 rank 16 GB，整机 128 GiB；自动挂载 `/dev/hugepages`） |
 | `MULTISTREAM_SHARED_EXPERT` | `1` | 共享专家多流（与 fused MC2 互斥） |

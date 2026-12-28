@@ -685,7 +685,7 @@ fi
 # ---- Round-2..8 A2 decode 内核编译缓存 + 挂载（0017-v41-a2-ascendc-decode-kernels.patch，A2_ASCENDC_KERNELS=1）---
 # .so 不进 git：按 kernels/a2_decode/ 源码 sha256（.build-hash）判断缓存新鲜度，
 # 不一致或缺任一 .so 时用 $IMAGE 一次性容器编译（build.sh；mhc 头文件取自挂载的
-# vllm-ascend 树），产物落 $A2_DECODE_KERNELS_DIR/{mhc_a2,ep8_a2,qkv_a2,w8a8_nz}/，再 :ro
+# vllm-ascend 树），产物落 $A2_DECODE_KERNELS_DIR/{mhc_a2,ep8_a2,qkv_a2,w8a8_nz,rope_scatter_a2}/，再 :ro
 # 挂到容器 /workspace/a2_decode_kernels。DRY_RUN 时只打印跳过信息（同 INT8 OPP
 # 模式），挂载与 env 仍写进 RUN_ARGS 供预览；钩子对缺 .so 本就原生回退，安全。
 A2_MOUNTS=()
@@ -701,11 +701,12 @@ if [ "$A2_ASCENDC_KERNELS" = "1" ]; then
      || [ ! -f "$A2_DECODE_KERNELS_DIR/mhc_a2/mhc_a2.so" ] \
      || [ ! -f "$A2_DECODE_KERNELS_DIR/ep8_a2/ep20_op.so" ] \
      || [ ! -f "$A2_DECODE_KERNELS_DIR/qkv_a2/qkv910.so" ] \
-     || [ ! -f "$A2_DECODE_KERNELS_DIR/w8a8_nz/lx_w8a8_nz.so" ]; then
+     || [ ! -f "$A2_DECODE_KERNELS_DIR/w8a8_nz/lx_w8a8_nz.so" ] \
+     || [ ! -f "$A2_DECODE_KERNELS_DIR/rope_scatter_a2/lx_rope_scatter.so" ]; then
     if [ "${DRY_RUN:-0}" = "1" ]; then
-      echo "[start] DRY_RUN=1：需要编译 A2 decode 内核（mhc_a2/ep20/qb8/w8a8_nz）-> $A2_DECODE_KERNELS_DIR（跳过落盘）" >&2
+      echo "[start] DRY_RUN=1：需要编译 A2 decode 内核（mhc_a2/ep20/qb8/w8a8_nz/rope_scatter）-> $A2_DECODE_KERNELS_DIR（跳过落盘）" >&2
     else
-      echo "[start] 编译 A2 decode 内核（mhc_a2/ep20/qb8/w8a8_nz，首次约 2~5 min）-> $A2_DECODE_KERNELS_DIR"
+      echo "[start] 编译 A2 decode 内核（mhc_a2/ep20/qb8/w8a8_nz/rope_scatter，首次约 2~5 min）-> $A2_DECODE_KERNELS_DIR"
       mkdir -p "$A2_DECODE_KERNELS_DIR"
       docker run --rm --privileged --entrypoint bash \
         -v "$A2_KERNELS_SRC:/src_a2_decode:ro" \
@@ -721,7 +722,8 @@ if [ "$A2_ASCENDC_KERNELS" = "1" ]; then
   # 已验证默认值（调用方同名环境变量可覆盖）；DSV41_OPT_ROPE_* 由 0017 中原 0019 垫片转发 0016。
   A2_ENVS+=(
     -e "DSV41_OPT_ROPE_SCATTER=${DSV41_OPT_ROPE_SCATTER:-1}"
-    -e "DSV41_OPT_ROPE_MAX_M=${DSV41_OPT_ROPE_MAX_M:-32}"
+    -e "DSV41_OPT_ROPE_MAX_M=${DSV41_OPT_ROPE_MAX_M:-192}"
+    -e "DSV41_OPT_ROPE_SCATTER_A2=${DSV41_OPT_ROPE_SCATTER_A2:-1}"
     -e "DSV41_OPT_MHC=${DSV41_OPT_MHC:-1}"
     -e "DSV41_OPT_MHC_MAX_M=${DSV41_OPT_MHC_MAX_M:-96}"
     -e "DSV41_OPT_MHC_FUSE_DQ=${DSV41_OPT_MHC_FUSE_DQ:-1}"
@@ -734,12 +736,14 @@ if [ "$A2_ASCENDC_KERNELS" = "1" ]; then
     -e "DSV41_OPT_QB8_MODE=${DSV41_OPT_QB8_MODE:-6}"
     -e "DSV41_OPT_QB8_MAX_M=${DSV41_OPT_QB8_MAX_M:-128}"
     -e "DSV41_OPT_W8A8_NZ=${DSV41_OPT_W8A8_NZ:-1}"
+    -e "DSV41_OPT_W8NZ_SD_MAX_M=${DSV41_OPT_W8NZ_SD_MAX_M:-192}"
   )
   # 可选 .so 路径覆盖（仅调用方显式设置时传入；钩子把空值当未设置处理）。
   [ -z "${DSV41_OPT_MHC_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_MHC_SO=$DSV41_OPT_MHC_SO")
   [ -z "${DSV41_OPT_EP8_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_EP8_SO=$DSV41_OPT_EP8_SO")
   [ -z "${DSV41_OPT_QB8_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_QB8_SO=$DSV41_OPT_QB8_SO")
   [ -z "${DSV41_OPT_W8A8_NZ_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_W8A8_NZ_SO=$DSV41_OPT_W8A8_NZ_SO")
+  [ -z "${DSV41_OPT_ROPE_SCATTER_A2_SO:-}" ] || A2_ENVS+=(-e "DSV41_OPT_ROPE_SCATTER_A2_SO=$DSV41_OPT_ROPE_SCATTER_A2_SO")
 fi
 
 PGO_MOUNTS=()
