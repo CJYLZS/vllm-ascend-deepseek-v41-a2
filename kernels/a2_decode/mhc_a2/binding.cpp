@@ -9,6 +9,11 @@ extern "C" void launch_mhc910_exact(void*,int,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,floa
 extern "C" void launch_mhc910_tiled(void*,int,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,float,float,int,int);
 extern "C" void launch_mhc910_exact_q(void*,int,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,float,float,int,int);
 extern "C" void launch_mhc910_tiled_q(void*,int,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,float,float,int,int);
+extern "C" void launch_mhc910_large_q(void*,int,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,float,float,int,int);
+#ifndef MHC_LARGE_TILE_M
+#define MHC_LARGE_TILE_M 160
+#endif
+constexpr int64_t kLargeTileM = MHC_LARGE_TILE_M;
 extern "C" void launch_mhc910_exact_q_gate(void*,int,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,float,float,int,int);
 extern "C" void launch_mhc910_tiled_q_gate(void*,int,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,U,float,float,int,int);
 #ifndef MHC_TILE_M
@@ -85,13 +90,16 @@ std::tuple<T,T,T,T,T,T,T,T> forward_q(const T& x,const T& r,const T& pre,const T
     auto np=at::empty_like(post), nc=at::empty_like(comb), na=at::empty_like(pre);
     const int64_t scratch = (n<=6)
         ? n*(20480+20*32)+20*256+((mode&32) ? n*(2560+8) : 0)
-        : 2*(kTileM*(20480+20*32)+20*kTileM*32)+20*256;
+        : (n<=96)
+            ? 2*(kTileM*(20480+20*32)+20*kTileM*32)+20*256
+            : 2*kLargeTileM*20480 + 20*static_cast<int64_t>(n)*32 + 20*static_cast<int64_t>(n)*16;
     auto tmp=at::empty({scratch},x.options().dtype(at::kFloat));
     U X=ptr(x),R=ptr(r),P=ptr(pre),B=ptr(post),C=ptr(comb),G=ptr(gamma),W=ptr(weight),S=ptr(scale),A=ptr(base);
     U NR=ptr(nr),Y=ptr(y),YQ=ptr(yq),YS=ptr(ys),NP=ptr(np),NC=ptr(nc),NA=ptr(na),T0=ptr(tmp);
-    enqueue(n<=6 ? "lxr_mhc910_exact_q" : "lxr_mhc910_tiled_q",[=](void* s) {
+    enqueue(n<=6 ? "lxr_mhc910_exact_q" : (n<=96 ? "lxr_mhc910_tiled_q" : "lxr_mhc910_large_q"),[=](void* s) {
         if(n<=6) launch_mhc910_exact_q(s,n,X,R,P,B,C,W,S,A,G,NR,Y,YQ,YS,NP,NC,NA,T0,ne,he,iters,mode);
-        else launch_mhc910_tiled_q(s,n,X,R,P,B,C,W,S,A,G,NR,Y,YQ,YS,NP,NC,NA,T0,ne,he,iters,mode);
+        else if(n<=96) launch_mhc910_tiled_q(s,n,X,R,P,B,C,W,S,A,G,NR,Y,YQ,YS,NP,NC,NA,T0,ne,he,iters,mode);
+        else launch_mhc910_large_q(s,n,X,R,P,B,C,W,S,A,G,NR,Y,YQ,YS,NP,NC,NA,T0,ne,he,iters,mode);
     });
     return {nr,y,yq,ys,np,nc,na,tmp};
 }

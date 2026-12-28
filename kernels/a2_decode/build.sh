@@ -76,11 +76,11 @@ build_mhc() {
   fi
   mkdir -p "$gen"
   python3 -B "$m/prepare.py" "$m/mhc910.asc" "$gen"
-  echo "[build] bisheng mhc_a2 kernel (dav-2201, TILE_M=64, HC=$hc)"
-  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared -DMHC_TILE_M=64 \
+  echo "[build] bisheng mhc_a2 kernel (dav-2201, TILE_M=64, LARGE_TILE_M=160, HC=$hc)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared -DMHC_TILE_M=64 -DMHC_LARGE_TILE_M=160 \
     -I"$gen" -I"$m" -I"$hc" "$m/kernel.asc" \
     -o "$o/libmhc_a2_kernel.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
-  g++ -fPIC -O2 -std=c++20 -DMHC_TILE_M=64 -c "$m/binding.cpp" -o "$WORK/mhc_binding.o" "${HOST_INC[@]}"
+  g++ -fPIC -O2 -std=c++20 -DMHC_TILE_M=64 -DMHC_LARGE_TILE_M=160 -c "$m/binding.cpp" -o "$WORK/mhc_binding.o" "${HOST_INC[@]}"
   g++ -shared -o "$o/mhc_a2.so" "$WORK/mhc_binding.o" -L"$o" -lmhc_a2_kernel \
     "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
   echo "[build] OK mhc_a2 -> $o/mhc_a2.so"
