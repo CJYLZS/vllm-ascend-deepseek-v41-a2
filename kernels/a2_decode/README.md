@@ -1,8 +1,6 @@
-# A2 decode kernels (Round-2/3/4/5/6/7/8 validated bundle)
+# A2 decode kernels
 
-AscendC sources for the L1+L2+L3-validated Round-2/3/4/5/6/7/8 decode optimizations on
-Ascend 910B3 (A2, `dav-2201`), packaged from the opbench bring-up
-(`/mnt/nfs/services/npu/_common/opbench/{mhc_a2,ep8_a2,qkv_a2,results/r4_p0_w8a8_nz}`).  Only the
+AscendC sources for the validated decode optimizations on Ascend 910B3 (A2, `dav-2201`).  Only the
 build-required sources are vendored here, verbatim (no kernel-source edits);
 benchmark/debug scripts, results and prebuilt `.so` files are **not** in git —
 `start-server.sh` builds them on first use and caches them under
@@ -41,6 +39,6 @@ falls back cleanly to the native vllm-ascend ops.
 
 Kernel ideas and the A3 reference implementations were adapted for A2
 (910B3 / `dav-2201`) from the community `chiro2001/dsv41-910-latency`
-project (MITNC-1.1), via a clean A2 adaptation in opbench (same numerics,
+project (MITNC-1.1), via a clean A2 adaptation (same numerics,
 bitwise-validated on 910B3). Vendored sources keep their upstream form;
 see `patches/MANIFEST.md` (`0017-v41-a2-ascendc-decode-kernels.patch`) for the integration notes.
