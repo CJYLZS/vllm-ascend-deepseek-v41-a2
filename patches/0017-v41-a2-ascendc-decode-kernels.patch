@@ -443,7 +443,7 @@ index d186ddee0..ccda8f4e7 100644
  import vllm.envs as envs
  from torch import nn
  from transformers import PretrainedConfig
-@@ -1176,6 +1177,176 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
+@@ -1176,6 +1177,198 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
      return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
  
  
@@ -504,9 +504,28 @@ index d186ddee0..ccda8f4e7 100644
 +    if not st["loaded"]:
 +        st["failed"] = True
 +        _mhc_marker(f"mhc_fallback:load_failed:{type(last_exc).__name__}")
-+    elif _mhc_gate_enabled():
-+        _mhc_install_gate_hook()
++    else:
++        if hasattr(torch.ops.lxr_mhc910_exact, "preallocate_workspace"):
++            try:
++                _ws_max_m = max(_mhc_max_m(), 96)
++                _ws_dev = torch.npu.current_device()
++                _ws_ptr = int(torch.ops.lxr_mhc910_exact.preallocate_workspace(_ws_max_m, _ws_dev))
++                _mhc_marker(
++                    f"mhc_ws_prealloc:M={_ws_max_m}:dev={_ws_dev}:"
++                    f"mod512={_ws_ptr % 512}:mod2m={_ws_ptr % (2 << 20)}"
++                )
++            except Exception as exc:  # noqa: BLE001
++                _mhc_marker(f"mhc_ws_prealloc_err:{type(exc).__name__}:{exc}")
++        if _mhc_gate_enabled():
++            _mhc_install_gate_hook()
 +    return st["loaded"]
++
++
++def _mhc_capture_max_m():
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_CAPTURE_MAX_M", "96"))
++    except ValueError:
++        return 96
 +
 +
 +def _mhc_handles(layer, x, residual, mixes, projection, scale, base, norm):
@@ -515,6 +534,9 @@ index d186ddee0..ccda8f4e7 100644
 +    n = x.shape[0] if x.ndim == 2 else -1
 +    if n > _mhc_max_m():
 +        _mhc_marker(f"mhc_fallback_max_m M={n} gate={_mhc_max_m()}")
++        return False
++    if n > _mhc_capture_max_m() and torch.npu.is_current_stream_capturing():
++        _mhc_marker(f"mhc_fallback_capture_max_m M={n} gate={_mhc_capture_max_m()}")
 +        return False
 +    h = layer.hidden_size
 +    if not (x.device.type == "npu" and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
@@ -620,7 +642,7 @@ index d186ddee0..ccda8f4e7 100644
  class DeepseekV41DecoderLayer(nn.Module):
      """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
  
-@@ -1325,6 +1496,44 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1325,6 +1518,44 @@ class DeepseekV41DecoderLayer(nn.Module):
  
      def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
          norm = self.post_attention_layernorm
@@ -665,7 +687,7 @@ index d186ddee0..ccda8f4e7 100644
          if self._supports_deepgemm_mega_mhc(x, residual, norm):
              args = self._mega_mhc_args(
                  x,
-@@ -1365,7 +1574,17 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1365,7 +1596,17 @@ class DeepseekV41DecoderLayer(nn.Module):
      def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
          norm = self.input_layernorm
          # Engram must update the materialized residual before attention.
@@ -684,7 +706,7 @@ index d186ddee0..ccda8f4e7 100644
              return None
          args = self._mega_mhc_args(
              x,
-@@ -1418,18 +1637,28 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1418,18 +1659,28 @@ class DeepseekV41DecoderLayer(nn.Module):
          next_layer: DeepseekV41DecoderLayer | None = None,
      ):
          packed_qkv = None
