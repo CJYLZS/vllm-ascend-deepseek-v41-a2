@@ -10,8 +10,8 @@
 ## 实测数据
 
 - **硬件与基座**：单机 8 × 910B3（A2），TP8/EP8，`DeepSeek-V4.1-Flash-1214-w4a8-Ascend`，`temperature=0`，`max_model_len=524288`（**512K**）。
-- **默认开启优化**：V2 runner + 6 个性能 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + Breakable ACLGraph（`FULL_AND_PIECEWISE`，20 decode 桶 + 8 prefill 桶 + SWA bounded replay）+ `STATIC_KERNEL=1`（`0008` 快照快加载）+ `0013`（上游 `#23515` G64 INT8 长 KV）+ `0014`（Mooncake 外部 KV 池）+ `0015`（上游 `#28032` `HcPre`/`A8W4 GMM` 核优化）+ **`0016`（Triton 融合 partial-RoPE + SWA scatter）** + **`0017`（A2 AscendC 算子套件：融合 `HcPost+HcPre+DynamicQuant+Router Gate`［支持 `M≤4096` 分块流水及 `M≤96` 单 pass packed Sinkhorn / 树形归约］/ EP8 W4A8 MoE / `Q_B+RoPE` / `FRACTAL_NZ` W8A8 `sd96` / AscendC `rope_scatter_a2` / `MoeInitRoutingV3` 量化复用）** + **`0018`（`QuantLightningIndexerV2` A2 核优化）** + `vllm-ttft-cpu-opt.patch`。
-- **KV 容量与 HBM 余量**：默认锁定 `NUM_GPU_BLOCKS_OVERRIDE=68000`（**`6,423,708 tokens / 12.25x @ 512K`**，动态 profiling 约 `69,415` 块 / `6.56M tokens`，较裸 `v0.35` BF16 `3.70M` 提升 **+73.7%**），8 卡启动稳态 HBM 占用 **`61,053–61,119 / 65,536 MiB`**（余 **`~4.3–4.4 GiB`**；预分配 2 MiB 对齐静态 workspace 覆盖 `M≤4096`）；外部 KV 池 **128 GiB**（`16 GB/rank`）。设 `INT8_LONG_KV=0` 可回退 `0010` 无损 BF16（`4.66M / 8.88x @ 512K`）。
+- **默认开启优化**：V2 runner + 6 个性能 gate + 共享专家多流 + PGO + `HCCL_OP_EXPANSION_MODE=AIV` + Breakable ACLGraph（`FULL_AND_PIECEWISE`，20 decode 桶 + 8 prefill 桶 + SWA bounded replay）+ `STATIC_KERNEL=1`（`0008` 快照快加载）+ `0013`（上游 `#23515` G64 INT8 长 KV）+ `0014`（Mooncake 外部 KV 池）+ `0015`（上游 `#28032` `HcPre`/`A8W4 GMM` 核优化）+ **`0016`（Triton 融合 partial-RoPE + SWA scatter）** + **`0017`（A2 AscendC 算子套件：融合 `HcPost+HcPre+DynamicQuant+Router Gate`［支持 `M≤4096` 分块流水及 `M≤96` 单 pass packed Sinkhorn / 树形归约］/ EP8 W4A8 MoE / `Q_B+RoPE` / `FRACTAL_NZ` W8A8 `sd96` / AscendC `rope_scatter_a2` / `MoeInitRoutingV3` 量化复用）** + **`0018`（`QuantLightningIndexerV2` A2 核优化）** + **`0019`（A2 图外异步 `TargetDeviceMetadata` + `replay_start` SMLA 元数据去重）** + `vllm-ttft-cpu-opt.patch`。
+- **KV 容量与 HBM 余量**：默认锁定 `NUM_GPU_BLOCKS_OVERRIDE=68000`（**`6,423,708 tokens / 12.25x @ 512K`**，动态 profiling 约 `69,415` 块 / `6.56M tokens`，较裸 `v0.35` BF16 `3.70M` 提升 **+73.7%**），8 卡启动稳态 HBM 占用 **`61,057–61,123 / 65,536 MiB`**（余 **`~4.3–4.4 GiB`**；预分配 2 MiB 对齐静态 workspace 覆盖 `M≤4096`）；外部 KV 池 **128 GiB**（`16 GB/rank`）。设 `INT8_LONG_KV=0` 可回退 `0010` 无损 BF16（`4.66M / 8.88x @ 512K`）。
 
 ### Decode 稳态吞吐与时延（`512K` 上下文启动）
 
@@ -22,28 +22,28 @@
 
 | 并发 `C` | 1 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|
-| **每步 ITL (ms)** | **20.37** | **24.96** | **31.76** | **38.92** | **55.61** |
-| 单流吞吐 (tok/s, `A=3/4/5`) | 147.3 / 196.4 / 245.5 | 120.2 / 160.3 / 200.3 | 94.5 / 126.0 / 157.5 | 77.1 / 102.8 / 128.5 | 53.9 / 71.9 / 89.9 |
-| 聚合吞吐 (tok/s, `A=3/4/5`) | 147 / 196 / 245 | 481 / 641 / 801 | 756 / 1008 / 1260 | 1233 / 1644 / 2055 | 1726 / 2302 / 2877 |
-| TTFT 中位数 (s) | 0.185 | 0.399 | 0.575 | 0.576 | 0.767 |
+| **每步 ITL (ms)** | **20.20** | **24.27** | **30.93** | **38.23** | **54.81** |
+| 单流吞吐 (tok/s, `A=3/4/5`) | 148.5 / 198.0 / 247.5 | 123.6 / 164.8 / 206.0 | 97.0 / 129.3 / 161.7 | 78.5 / 104.6 / 130.8 | 54.7 / 73.0 / 91.2 |
+| 聚合吞吐 (tok/s, `A=3/4/5`) | 149 / 198 / 248 | 494 / 659 / 824 | 776 / 1035 / 1293 | 1256 / 1674 / 2093 | 1752 / 2335 / 2919 |
+| TTFT 中位数 (s) | 0.188 | 0.355 | 0.519 | 0.530 | 0.735 |
 
 **Agent 多轮对话（`128K → 1K`）**：
 
 | 并发 `C` | 1 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|
-| **每步 ITL (ms)** | **19.51** | **25.47** | **33.16** | **43.09** | **61.02** |
-| 单流吞吐 (tok/s, `A=3/4/5`) | 153.8 / 205.0 / 256.3 | 117.8 / 157.0 / 196.3 | 90.5 / 120.6 / 150.8 | 69.6 / 92.8 / 116.0 | 49.2 / 65.6 / 81.9 |
-| 聚合吞吐 (tok/s, `A=3/4/5`) | 154 / 205 / 256 | 471 / 628 / 785 | 724 / 965 / 1206 | 1114 / 1485 / 1857 | 1573 / 2098 / 2622 |
-| TTFT 中位数 (s) | 0.619 | 0.928 | 1.321 | 1.800 | 2.711 |
+| **每步 ITL (ms)** | **19.82** | **24.96** | **32.25** | **41.74** | **60.29** |
+| 单流吞吐 (tok/s, `A=3/4/5`) | 151.4 / 201.8 / 252.3 | 120.2 / 160.3 / 200.3 | 93.0 / 124.0 / 155.0 | 71.9 / 95.8 / 119.8 | 49.8 / 66.3 / 82.9 |
+| 聚合吞吐 (tok/s, `A=3/4/5`) | 151 / 202 / 252 | 481 / 641 / 801 | 744 / 992 / 1240 | 1150 / 1533 / 1917 | 1592 / 2123 / 2654 |
+| TTFT 中位数 (s) | 0.608 | 0.864 | 1.122 | 1.646 | 2.529 |
 
 **长上下文编程（`256K → 1K`）**：
 
 | 并发 `C` | 1 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|
-| **每步 ITL (ms)** | **19.77** | **25.78** | **33.33** | **43.84** | **65.72** |
-| 单流吞吐 (tok/s, `A=3/4/5`) | 151.7 / 202.3 / 252.9 | 116.4 / 155.2 / 194.0 | 90.0 / 120.0 / 150.0 | 68.4 / 91.2 / 114.0 | 45.6 / 60.9 / 76.1 |
-| 聚合吞吐 (tok/s, `A=3/4/5`) | 152 / 202 / 253 | 466 / 621 / 776 | 720 / 960 / 1200 | 1095 / 1460 / 1825 | 1461 / 1948 / 2435 |
-| TTFT 中位数 (s) | 1.271 | 1.545 | 2.298 | 2.903 | 3.955 |
+| **每步 ITL (ms)** | **19.74** | **25.30** | **33.13** | **44.54** | **65.01** |
+| 单流吞吐 (tok/s, `A=3/4/5`) | 152.0 / 202.6 / 253.3 | 118.6 / 158.1 / 197.6 | 90.6 / 120.7 / 150.9 | 67.4 / 89.8 / 112.3 | 46.1 / 61.5 / 76.9 |
+| 聚合吞吐 (tok/s, `A=3/4/5`) | 152 / 203 / 253 | 474 / 632 / 791 | 724 / 966 / 1207 | 1078 / 1437 / 1796 | 1477 / 1969 / 2461 |
+| TTFT 中位数 (s) | 1.125 | 1.501 | 1.949 | 2.473 | 3.757 |
 
 ```bash
 # 复现命令（8K / 128K / 256K -> 1024）
@@ -164,6 +164,8 @@ FORCE=1 bash start-server.sh
 | `TRITON_CACHE_DIR` / `NUMBA_CACHE_DIR` | `$CACHE_DIR/{triton,numba}` | Triton / Numba JIT 持久化缓存 |
 | `STATIC_KERNEL_CACHE_DIR` / `STATIC_KERNEL_INSTALL_CACHE_DIR` | `$CACHE_DIR/static_kernel_{compile_outputs,install_cache}` | 静态算子 `.run` 缓存与预安装快照目录（`VLLM_ASCEND_STATIC_KERNEL_FAST_RELOAD=1`、`OP_CACHE=1`、`JOBS=96`） |
 | `CUSTOM_OPP_INT8KV_DIR` | `$SRC_DIR/custom_opp_int8kv` | `0013` / `0015` 自定义 AscendC OPP 缓存目录 |
+| `DSV41_OPT_ASYNC_DEV_META` | `1` | 启用 `0019` A2 图外异步 `TargetDeviceMetadata`（`ExternalEvent`），将注意力/索引 AICPU 元数据与首层 AICore 计算并行；设 `0` 回退同步串行 |
+| `DSV41_OPT_REPLAY_SMLA_DEDUP` | `1` | 启用 `0019` A2 `replay_start` 跨组 SMLA 元数据去重（混合 P+D / 前缀命中场景显著降低重复计算与等待）；设 `0` 回退按组重复计算 |
 | `A2_ASCENDC_KERNELS` | `1` | 启用 `0017` A2 AscendC decode 算子套件（首次自动编译并按 sha256 缓存至 `$SRC_DIR/a2_decode_kernels`）；设 `0` 一键回退原生算子，排查问题时亦可通过 `DSV41_OPT_{MHC,EP8_MOE,QB8,W8A8_NZ,ROPE_SCATTER_A2,MOE_INIT_REUSE_DQ}=0` 单独关闭任一算子（`DSV41_OPT_W8NZ_SD_MAX_M=48` 可将 `shared_down` 恢复至 `M<=48`，`DSV41_OPT_ROPE_MAX_M=32` 可收紧 RoPE+Scatter 门限） |
 | `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
 | `KV_OFFLOAD` / `KV_DRAM_GB` / `KV_HUGEPAGES` | `0` / `16` / `auto` | Memcache 外部 KV 池（默认每 rank 16 GB，整机 128 GiB；自动挂载 `/dev/hugepages`） |
@@ -231,7 +233,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-默认包含 **17 个 `vllm-ascend` 补丁（`series.conf` 16 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁**，详细分类与上游 PR 跟踪见 [patches/MANIFEST.md](patches/MANIFEST.md)：
+默认包含 **18 个 `vllm-ascend` 补丁（`series.conf` 17 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁**，详细分类与上游 PR 跟踪见 [patches/MANIFEST.md](patches/MANIFEST.md)：
 
 | 补丁 | 作用 |
 |---|---|
@@ -251,6 +253,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0016-v41-triton-rope-scatter.patch` | `M≤32` 门控 Triton 融合 `interleave partial-RoPE + BF16 SWA KV Scatter` |
 | `0017-v41-a2-ascendc-decode-kernels.patch` | A2 AscendC 算子套件（融合 `HcPost+HcPre+DynamicQuant+Router Gate`［`M≤4096` 分块流水 + `M≤96` 单 pass packed Sinkhorn］、EP8 W4A8 MoE、`Q_B+RoPE`、`FRACTAL_NZ` W8A8 `sd96`、AscendC `rope_scatter_a2` 及 `MoeInitRoutingV3` 量化复用；源码 `kernels/a2_decode/`） |
 | `0018-v41-qli-v2-a2-opt.patch` | `QuantLightningIndexerV2` A2 算子优化（AIV 向量化/缩窄排序与自适应 `s1BaseSize`） |
+| `0019-v41-a2-async-device-metadata.patch` | A2 图外异步 `TargetDeviceMetadata`（`ExternalEvent`）与 `replay_start` 跨组 SMLA 元数据去重 |
 | `1001-mm-encoder-data-parallel.patch` | V4.1 视觉编码器 TP 数据并行（`MM_ENCODER_PARALLEL=1`） |
 | `vllm-ttft-cpu-opt.patch` | `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
 | `vllm.patch` | `deepseek_v41_encoding.py`：控制 token 零宽空格逃逸与空 developer content 保护 |
