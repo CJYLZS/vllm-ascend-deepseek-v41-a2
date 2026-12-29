@@ -1,0 +1,213 @@
+diff --git a/vllm_ascend/worker/device_metadata.py b/vllm_ascend/worker/device_metadata.py
+--- a/vllm_ascend/worker/device_metadata.py
++++ b/vllm_ascend/worker/device_metadata.py
+@@ -204,8 +204,8 @@
+     Every producer is joined before the next async step may reuse its inputs.
+     """
+ 
+-    def __init__(self):
+-        self.executor = DeviceMetadataExecutor(capture_producers=True)
++    def __init__(self, *, capture_producers: bool = True):
++        self.executor = DeviceMetadataExecutor(capture_producers=capture_producers)
+         self._tasks: tuple[DeviceMetadataTask, ...] = ()
+         self._failed = False
+ 
+@@ -223,6 +223,8 @@
+ 
+         if self._failed:
+             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
++        if not self.executor.capture_producers and self.executor.submission_in_flight:
++            self.finish()
+         if self.executor.submission_in_flight or self._tasks:
+             raise RuntimeError("Target metadata was not retired before rebuilding inputs")
+         providers = {
+@@ -234,7 +236,9 @@
+         }
+         with ExitStack() as stack:
+             for provider in providers.values():
+-                stack.enter_context(provider.defer_device_metadata(in_graph=full_graph))
++                stack.enter_context(
++                    provider.defer_device_metadata(in_graph=(full_graph and self.executor.capture_producers))
++                )
+             try:
+                 yield
+             except BaseException:
+@@ -261,16 +265,40 @@
+             self._tasks = ()
+             raise
+ 
++    def begin_external_graph(self, batch_descriptor: BatchDescriptor | None) -> None:
++        """Submit external-event metadata producers before FULL capture/replay."""
++        if self.executor.capture_producers or self.executor.submission_in_flight:
++            return
++        if not self._tasks:
++            if batch_descriptor is not None and batch_descriptor in self.executor._external_frontiers:
++                raise RuntimeError(f"Missing device metadata tasks for external graph {batch_descriptor}")
++            return
++        try:
++            self.executor.submit(self._tasks, batch_descriptor=batch_descriptor)
++        except BaseException:
++            self._failed = True
++            if self.executor.submission_in_flight:
++                torch.npu.current_stream().wait_stream(self.executor.stream)
++                self.executor.release()
++            self._tasks = ()
++            raise
++
+     def finish(self):
+         if self.executor.submission_in_flight:
+-            # Capture the join too, including any producer without a consumer
+-            # in a dummy path. Never globally synchronize the device/host.
+-            for task in self._tasks:
+-                self.executor.wait(task.stage, task.group_id)
++            # External-event FULL graph replay already executes wait+reset on
++            # device without updating Python _waited_stages; never double-wait.
++            if not self.executor.uses_external_events:
++                # Capture the join too, including any producer without a consumer
++                # in a dummy path. Never globally synchronize the device/host.
++                for task in self._tasks:
++                    self.executor.wait(task.stage, task.group_id)
+             self.executor.release()
+         self._tasks = ()
+ 
+     def finish_replay(self):
++        if not self.executor.capture_producers:
++            self.finish()
++            return
+         # Producers, waits and joins are all graph nodes. Runtime preparation
+         # only refreshed their persistent inputs; do not re-submit on the host.
+         if self.executor.submission_in_flight:
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -637,19 +637,29 @@
+         prepare_v41_source_rope(self)
+         # Recreate along with KV initialization: profiling capture owns a
+         # throwaway model state and must not leak event/buffer bindings.
+-        self.model_state.device_metadata = (
+-            TargetDeviceMetadata()
+-            if uses_a5_packed_cache()
+-            and (
+-                self.model_config.architecture == "DeepseekV41ForCausalLM"
+-                or (
+-                    self.model_config.architecture == "KimiK31ForConditionalGeneration"
+-                    and enable_sfa_dcp_sharded_indexer(self.vllm_config)
+-                    and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+-                )
+-            )
+-            else None
++        import os as _os
++
++        _async_dev_meta_a2 = (
++            not uses_a5_packed_cache()
++            and _os.environ.get("DSV41_OPT_ASYNC_DEV_META", "0") == "1"
++            and self.model_config.architecture == "DeepseekV41ForCausalLM"
+         )
++        if uses_a5_packed_cache() and (
++            self.model_config.architecture == "DeepseekV41ForCausalLM"
++            or (
++                self.model_config.architecture == "KimiK31ForConditionalGeneration"
++                and enable_sfa_dcp_sharded_indexer(self.vllm_config)
++                and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
++            )
++        ):
++            self.model_state.device_metadata = TargetDeviceMetadata()
++        elif _async_dev_meta_a2:
++            self.model_state.device_metadata = TargetDeviceMetadata(capture_producers=False)
++            logger.info_once(
++                "A2 async TargetDeviceMetadata(capture_producers=False) enabled via DSV41_OPT_ASYNC_DEV_META=1"
++            )
++        else:
++            self.model_state.device_metadata = None
+ 
+         # Register the exact bound state-copy layouts; kernel_warmup owns
+         # compilation before model dummy runs and graph capture.
+diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/aclgraph_utils.py
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -131,6 +131,8 @@
+         attn_metadata = self.model_runner.model_state.attn_metadata
+         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+         try:
++            if metadata is not None and not metadata.executor.capture_producers:
++                metadata.begin_external_graph(desc)
+             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
+             has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
+             if prepare_engram is not None and has_pending_engram:
+@@ -169,6 +171,12 @@
+         graph.update(self.update_stream, resolved_tasks)
+         return ret
+ 
++    def _capture_stream(self, desc: BatchExecutionDescriptor):
++        metadata = getattr(self.model_runner.model_state, "device_metadata", None)
++        if metadata is not None and not metadata.executor.capture_producers and desc.cg_mode == CUDAGraphMode.FULL:
++            metadata.begin_external_graph(desc)
++        return super()._capture_stream(desc)
++
+     def capture(
+         self,
+         model: nn.Module,
+@@ -238,15 +246,24 @@
+             _EXTRA_CTX.is_draft_model_prefill = True
+ 
+         try:
+-            if self.device_metadata is not None:
++            if self.device_metadata is not None and (
++                self.device_metadata.executor.capture_producers or not _EXTRA_CTX.capturing
++            ):
+                 self.device_metadata.begin_forward()
+             return self.original_model(*args, **kwargs)
+         finally:
+             # Breakable PIECEWISE records metadata events before capture.
+             # run_pw_graph retires unused producers after the last segment closes.
+-            if self.device_metadata is not None and (
+-                forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+-                or not BreakableCUDAGraphCapture.is_active()
++            if (
++                self.device_metadata is not None
++                and (
++                    self.device_metadata.executor.capture_producers
++                    or not _EXTRA_CTX.capturing
++                )
++                and (
++                    forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
++                    or not BreakableCUDAGraphCapture.is_active()
++                )
+             ):
+                 self.device_metadata.finish()
+ 
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -92,6 +92,7 @@
+ # at high concurrency and prefill). Compatible with INT8_LONG_KV=1 because
+ # SWA cache stays BF16.
+ _V41_TRITON_ROPE_SCATTER = os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_SCATTER", "1") != "0"
++_V41_REPLAY_SMLA_DEDUP = os.environ.get("DSV41_OPT_REPLAY_SMLA_DEDUP", "0") == "1"
+ try:
+     _V41_TRITON_ROPE_MAX_M = int(os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_MAX_M", "32"))
+ except Exception:  # noqa: BLE001
+@@ -1994,7 +1995,11 @@
+         self._request_counts_metadata = counts
+         separate_smla = (
+             kwargs.get("v41_smla_override", False)
+-            or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache)
++            or (
++                getattr(common, "replay_start", None) is not None
++                and not self._uses_a5_packed_cache
++                and not _V41_REPLAY_SMLA_DEDUP
++            )
+             or kwargs.get("replay_start") is not None
+             or kwargs.get("ori_sparse_indices") is not None
+             or kwargs.get("num_query_heads") is not None
+@@ -2379,7 +2384,9 @@
+                 replay_masks[replay_key] = (replay_visible_lens, common.query_start_loc, req.seq_lens, replay_start)
+             else:
+                 replay_visible_lens = cached_replay[0]
+-            if self._uses_a5_packed_cache and self.common_v41_smla_metadata is self.common_v41_batch_metadata:
++            if (
++                self._uses_a5_packed_cache or _V41_REPLAY_SMLA_DEDUP
++            ) and self.common_v41_smla_metadata is self.common_v41_batch_metadata:
+                 # Isolate different replay contracts independently of the
+                 # planner's own cache keys (row-only or per-ratio FD plans).
+                 replay_plans = self.common_v41_batch_metadata.setdefault("replay_smla_plans", {})
