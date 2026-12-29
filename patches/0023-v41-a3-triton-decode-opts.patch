@@ -1,0 +1,693 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index 460de3cf8..89d855c96 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -66,8 +66,14 @@ from vllm_ascend.ops.rope_dsv4 import (
+     get_cos_and_sin_dsa,
+     get_full_cos_and_sin_dsa_for_layer,
+ )
++from vllm.triton_utils import HAS_TRITON
++
+ from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
++from vllm_ascend.ops.triton.dsv41_cache_lengths import build_c2_cache_lengths
++from vllm_ascend.ops.triton.dsv41_swa_cache import dsv41_rmsnorm_rope_cache
+ from vllm_ascend.utils import (
++    AscendDeviceType,
++    get_ascend_device_type,
+     get_config_value,
+     get_potential_max_tokens,
+     npu_stream_switch,
+@@ -83,12 +89,13 @@ from vllm_ascend.worker.device_metadata import (
+ 
+ V41_METADATA_BUFFER_SIZE = 1024
+ 
+-import os
+ # Fused interleave partial-RoPE + BF16 SWA paged scatter (Triton, M-gated).
+ # Default ON for M <= 32 (decode c=1..4 at SPEC_TOKENS=5); above the gate
+ # falls back to production _apply_rotary + scatter_cache_sk (zero overhead
+ # at high concurrency and prefill). Compatible with INT8_LONG_KV=1 because
+ # SWA cache stays BF16.
++import os
++
+ _V41_TRITON_ROPE_SCATTER = os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_SCATTER", "1") != "0"
+ try:
+     _V41_TRITON_ROPE_MAX_M = int(os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_MAX_M", "32"))
+@@ -614,6 +621,40 @@ class AscendDSAV41Impl:
+             and (metadata.num_prefills > 0 or metadata.num_decodes != metadata.num_reqs)
+         )
+ 
++    def _try_write_fused_swa_cache(self, attn, metadata, projected_kv, cos, sin) -> bool:
++        if (
++            not HAS_TRITON
++            or metadata.num_prefills
++            or metadata.num_decodes != metadata.num_reqs
++            or metadata.global_metadata is not None
++            or getattr(attn, "packed_cache_ops", None) is not None
++            or projected_kv.ndim != 2
++            or projected_kv.shape[1] != attn.head_dim
++        ):
++            return False
++        rows = projected_kv.shape[0]
++        if get_ascend_device_type() != AscendDeviceType.A3 or not (0 < rows <= 192):
++            return False
++        norm = attn.kv_norm
++        if getattr(norm, "bias_loaded", False):
++            return False
++        weight = getattr(norm, "weight", None)
++        if not isinstance(weight, torch.Tensor) or weight.ndim != 1 or weight.shape[0] != attn.head_dim:
++            return False
++        eps = float(getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6)))
++        cache = attn.dsa_attn.swa_cache_layer.kv_cache
++        return dsv41_rmsnorm_rope_cache(
++            projected_kv,
++            weight,
++            cos,
++            sin,
++            cache,
++            metadata.slot_mapping,
++            eps,
++            attn.nope_head_dim,
++            rowwise=rows <= 96,
++        )
++
+     @classmethod
+     def _project_kv(cls, attn, hidden_states, cos, sin):
+         kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
+@@ -679,18 +720,25 @@ class AscendDSAV41Impl:
+                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+                 else:
+                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
++                raw_kv = attn.wkv(hidden_states)
+                 kv_written = (
+                     start_swa_cache_write is None
+-                    and _rope_scatter_swa(
+-                        attn,
+-                        local_metadata.swa,
+-                        attn.kv_norm(attn.wkv(hidden_states)).view(-1, attn.head_dim),
+-                        cos,
+-                        sin,
+-                        owner=self,
+-                    )
++                    and self._try_write_fused_swa_cache(attn, local_metadata.swa, raw_kv, cos, sin)
+                 )
+-                kv = None if kv_written else self._project_kv(attn, hidden_states, cos, sin)
++                if kv_written:
++                    kv = None
++                else:
++                    kv_normed = attn.kv_norm(raw_kv).view(-1, attn.head_dim)
++                    kv_written = (
++                        start_swa_cache_write is None
++                        and _rope_scatter_swa(attn, local_metadata.swa, kv_normed, cos, sin, owner=self)
++                    )
++                    if kv_written:
++                        kv = None
++                    else:
++                        kv = kv_normed.view(-1, 1, attn.head_dim)
++                        self._apply_rotary(attn, kv, cos, sin)
++                        kv = kv.squeeze(1)
+             else:
+                 q = qr = None
+                 kv_written = False
+@@ -1311,6 +1359,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+         # and matches the eager chain on all ratio/skip combinations, at one
+         # launch instead of ~100 host ops per call.
+         self._triton_slot_mapping = bool(envs.VLLM_ASCEND_V41_TRITON_SLOT_MAPPING)
++        self._use_decode_lengths = HAS_TRITON and get_ascend_device_type() == AscendDeviceType.A3
+         # build() runs once per KV cache group per step and these values depend
+         # only on the config: resolve them once here. The HF config object is
+         # served by a patched __getattribute__ whose missing-key fallback costs
+@@ -1850,8 +1899,18 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
+                 lengths, residual = self._compressed_len_replay_views.get(
+                     (self._cache_seq_lens, self._cmp_residual), req.num_reqs
+                 )
+-                torch.div(req.seq_lens, req.compress_ratio, rounding_mode="floor", out=lengths)
+-                torch.remainder(req.seq_lens, req.compress_ratio, out=residual)
++                if (
++                    self._use_decode_lengths
++                    and req.num_prefills == 0
++                    and req.num_reqs > 0
++                    and req.seq_lens.device.type == "npu"
++                    and req.seq_lens.shape == lengths.shape == residual.shape
++                    and all(t.dtype == torch.int32 and t.is_contiguous() for t in (req.seq_lens, lengths, residual))
++                ):
++                    build_c2_cache_lengths(req.seq_lens, lengths, residual)
++                else:
++                    torch.div(req.seq_lens, req.compress_ratio, rounding_mode="floor", out=lengths)
++                    torch.remainder(req.seq_lens, req.compress_ratio, out=residual)
+                 compressed_lengths = (lengths, residual)
+                 self.common_v41_batch_metadata["lengths:c2"] = compressed_lengths
+             req.cache_seq_lens, req.cmp_residual = compressed_lengths
+diff --git a/vllm_ascend/models/deepseek_v41/engram/hash_state.py b/vllm_ascend/models/deepseek_v41/engram/hash_state.py
+index 59ec3e486..c52f81e67 100644
+--- a/vllm_ascend/models/deepseek_v41/engram/hash_state.py
++++ b/vllm_ascend/models/deepseek_v41/engram/hash_state.py
+@@ -34,6 +34,7 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
+ from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel, _hash_ids_kernel
+ 
+ _HASH_BLOCK_TOKENS = 32
++_PAIR_TOKEN_LIMIT = 96
+ 
+ 
+ class _EngramJitKernel(AscendTritonJitKernel[tuple[tuple[str, Any], ...]]):
+@@ -174,6 +175,7 @@ class AscendNgramHashState(NgramHashState):
+         req_ids = input_ids.new_empty(num_tokens, dtype=torch.int32)
+         grid = triton.cdiv(num_tokens, _HASH_BLOCK_TOKENS)
+         _REQUEST_INDEX(_request_index_args(query_start_loc, req_ids, num_tokens), (grid,))
++        pair_layers = cache is None and num_layers == 2 and num_tokens <= _PAIR_TOKEN_LIMIT
+         _HASH_IDS(
+             self._hash_launch_args(
+                 input_ids,
+@@ -192,8 +194,9 @@ class AscendNgramHashState(NgramHashState):
+                 mask_out=mask_out,
+                 blocked_mask=blocked_mask,
+                 layer_first=layer_first,
++                pair_layers=pair_layers,
+             ),
+-            (grid, num_layers),
++            (num_tokens, 1) if pair_layers else (grid, num_layers),
+         )
+         return output
+ 
+@@ -233,6 +236,8 @@ class AscendNgramHashState(NgramHashState):
+                         layer_first=layer_first,
+                     )
+                 )
++        if self.multipliers.shape[0] == 2:
++            cases += [dict(case, BLOCK_T=1, PAIR_LAYERS=True) for case in cases]
+         _HASH_IDS.register_warmup(tuple(cases))
+ 
+     def _hash_launch_args(
+@@ -254,6 +259,7 @@ class AscendNgramHashState(NgramHashState):
+         mask_out=None,
+         blocked_mask=False,
+         layer_first=False,
++        pair_layers=False,
+     ):
+         num_heads = self.primes.shape[-1]
+         # Compile-only inputs need pointer dtypes, while forward uses the
+@@ -288,7 +294,8 @@ class AscendNgramHashState(NgramHashState):
+             cache_block_size=self.block_size,
+             MAX_NGRAM=self.multipliers.shape[-1],
+             num_heads=num_heads,
+-            BLOCK_T=_HASH_BLOCK_TOKENS,
++            BLOCK_T=1 if pair_layers else _HASH_BLOCK_TOKENS,
++            PAIR_LAYERS=pair_layers,
+             BLOCK_H=triton.next_power_of_2(num_heads),
+             dead_id=DEAD_ID,
+             lookback_depth=lookback_token_ids.shape[1],
+diff --git a/vllm_ascend/ops/rope_dsv4.py b/vllm_ascend/ops/rope_dsv4.py
+index 63c6fe2b0..a8a1a0c32 100644
+--- a/vllm_ascend/ops/rope_dsv4.py
++++ b/vllm_ascend/ops/rope_dsv4.py
+@@ -10,6 +10,7 @@ from vllm.config import VllmConfig
+ from vllm.platforms import current_platform
+ 
+ from vllm_ascend import envs
++from vllm_ascend.ops.triton.dsv41_rope_gather import try_rope_gather
+ from vllm_ascend.utils import speculator_uses_target_hidden_states
+ 
+ _ROPE_RUNTIME_VIEW_CACHE_SIZE = 32
+@@ -179,17 +180,14 @@ def get_cos_and_sin_dsa(
+                     views = (buf_cos[:num_tokens], buf_sin[:num_tokens])
+                     views_by_size[num_tokens] = views
+ 
++                out_cos, out_sin = views
++                if try_rope_gather(pos_tensor, full_rope_cos, full_rope_sin, out_cos, out_sin):
++                    batch_result[config_key][group_name] = (out_cos, out_sin)
++                    continue
+                 if envs.VLLM_ASCEND_ROPE_INDEX_SELECT and pos_tensor.ndim == 1:
+-                    # Experimental: avoid expanding one row index per rotary
+-                    # element. Keep writes in the same resident graph buffers,
+-                    # including each independent speculative draft slot.
+                     indices = (
+                         pos_tensor if pos_tensor.dtype in (torch.int32, torch.int64) else pos_tensor.to(torch.long)
+                     )
+-                    # v0.35: buf_cos/buf_sin already point at this draft slot
+-                    # (spec_buffers[draft_index - 1] above), and `views` is the
+-                    # cached [..num_tokens] prefix of the same buffers.
+-                    out_cos, out_sin = views
+                     torch.index_select(full_rope_cos, 0, indices, out=out_cos)
+                     torch.index_select(full_rope_sin, 0, indices, out=out_sin)
+                     batch_result[config_key][group_name] = (out_cos, out_sin)
+diff --git a/vllm_ascend/ops/triton/dspark_nan_to_neginf.py b/vllm_ascend/ops/triton/dspark_nan_to_neginf.py
+new file mode 100644
+index 000000000..5dea000a1
+--- /dev/null
++++ b/vllm_ascend/ops/triton/dspark_nan_to_neginf.py
+@@ -0,0 +1,25 @@
++# SPDX-License-Identifier: Apache-2.0
++"""NaN handling for greedy DSpark sampling on A3."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit(do_not_specialize=["numel"])
++def _dspark_nan_to_neginf_kernel(input_ptr, output_ptr, numel, BLOCK_SIZE: tl.constexpr):
++    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++    valid = offsets < numel
++    bits = tl.load(input_ptr + offsets, mask=valid, other=0)
++    # BF16 NaNs have magnitude above infinity. Signed int16 -128 is 0xff80.
++    cleaned = tl.where((bits & 0x7FFF) > 0x7F80, -128, bits)
++    tl.store(output_ptr + offsets, cleaned, mask=valid)
++
++
++def dspark_nan_to_neginf(logits: torch.Tensor) -> torch.Tensor:
++    """Return a separate BF16 tensor, preserving all non-NaN bits including signed zero."""
++    assert logits.dtype == torch.bfloat16 and logits.is_contiguous()
++    output = torch.empty_like(logits)
++    block_size = 4096
++    grid = (triton.cdiv(logits.numel(), block_size),)
++    _dspark_nan_to_neginf_kernel[grid](logits.view(torch.int16), output.view(torch.int16), logits.numel(), block_size)
++    return output
+diff --git a/vllm_ascend/ops/triton/dsv41_cache_lengths.py b/vllm_ascend/ops/triton/dsv41_cache_lengths.py
+new file mode 100644
+index 000000000..09e830d76
+--- /dev/null
++++ b/vllm_ascend/ops/triton/dsv41_cache_lengths.py
+@@ -0,0 +1,23 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Compute C2 cache lengths and residuals in one launch."""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit(do_not_specialize=["count"])
++def _decode_cache_lengths_kernel(seq, lengths, residuals, count, BLOCK: tl.constexpr):
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = offsets < count
++    values = tl.load(seq + offsets, mask=mask, other=0)
++    # Arithmetic shift on signed int32 matches floor division even for negative lengths.
++    tl.store(lengths + offsets, values >> 1, mask=mask)
++    tl.store(residuals + offsets, values & 1, mask=mask)
++
++
++def build_c2_cache_lengths(seq: torch.Tensor, lengths: torch.Tensor, residuals: torch.Tensor) -> None:
++    """Write floor(seq / 2) and seq % 2 into matching contiguous int32 NPU vectors."""
++    block = 64
++    count = seq.numel()
++    _decode_cache_lengths_kernel[(triton.cdiv(count, block),)](seq, lengths, residuals, count, BLOCK=block)
+diff --git a/vllm_ascend/ops/triton/dsv41_rope_gather.py b/vllm_ascend/ops/triton/dsv41_rope_gather.py
+new file mode 100644
+index 000000000..f713add1d
+--- /dev/null
++++ b/vllm_ascend/ops/triton/dsv41_rope_gather.py
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Paired FP32 RoPE lookup for small decode batches."""
++
++import torch
++from vllm.triton_utils import HAS_TRITON, tl, triton
++
++
++@triton.jit
++def _rope_gather_kernel(positions, cos, sin, out_cos, out_sin, capacity: tl.constexpr):
++    row = tl.program_id(0)
++    pos = tl.load(positions + row).to(tl.int64)
++    valid = (pos >= 0) & (pos < capacity)
++    cols = tl.arange(0, 64)
++    src = tl.where(valid, pos, 0) * 64 + cols
++    dst = row * 64 + cols
++    tl.store(out_cos + dst, tl.where(valid, tl.load(cos + src), float("nan")))
++    tl.store(out_sin + dst, tl.where(valid, tl.load(sin + src), float("nan")))
++
++
++def try_rope_gather(positions, cos, sin, out_cos, out_sin) -> bool:
++    """Write both caller-owned views on the current stream, or decline unsupported layouts."""
++    rows = positions.size(0)
++    if (
++        not HAS_TRITON
++        or positions.device.type != "npu"
++        or positions.ndim != 1
++        or not 0 < rows <= 192
++        or positions.dtype not in (torch.int64, torch.int32)
++        or not positions.is_contiguous()
++        or cos.shape != (1048576, 1, 1, 64)
++        or sin.shape != cos.shape
++        or out_cos.shape != (rows, 1, 1, 64)
++        or out_sin.shape != out_cos.shape
++        or any(
++            t.dtype != torch.float32 or not t.is_contiguous() or t.device != positions.device
++            for t in (cos, sin, out_cos, out_sin)
++        )
++    ):
++        return False
++    _rope_gather_kernel[(rows,)](positions, cos, sin, out_cos, out_sin, cos.size(0))
++    return True
+diff --git a/vllm_ascend/ops/triton/dsv41_swa_cache.py b/vllm_ascend/ops/triton/dsv41_swa_cache.py
+new file mode 100644
+index 000000000..4a76c7c88
+--- /dev/null
++++ b/vllm_ascend/ops/triton/dsv41_swa_cache.py
+@@ -0,0 +1,216 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek-V4.1 SWA RMSNorm, partial RoPE and paged-cache store.
++
++The projection GEMM remains separate. Triton normalizes each WKV row,
++applies interleaved partial RoPE, and writes directly to the builder-prepared
++physical SWA cache coordinate. No intermediate KV tensor is materialized.
++"""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++from vllm_ascend.ops.triton.triton_utils import (
++    extract_slice,
++    get_vectorcore_num,
++    init_device_properties_triton,
++    insert_slice,
++)
++
++HEAD_DIM = 512
++ROPE_DIM = 64
++
++
++@triton.jit
++def _dsv41_rmsnorm_rope_cache_row_kernel(
++    projected_kv,
++    norm_weight,
++    cos,
++    sin,
++    cache,
++    slot_mapping,
++    KV_TOKEN_STRIDE: tl.constexpr,
++    COS_TOKEN_STRIDE: tl.constexpr,
++    SIN_TOKEN_STRIDE: tl.constexpr,
++    SLOT_TOKEN_STRIDE: tl.constexpr,
++    CACHE_BLOCK_STRIDE: tl.constexpr,
++    CACHE_TOKEN_STRIDE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    ROPE_DIM: tl.constexpr,
++    EPS: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    slot = slot_mapping + token * SLOT_TOKEN_STRIDE
++    block = tl.load(slot).to(tl.int64)
++    offset = tl.load(slot + 1).to(tl.int64)
++    if (block >= 0) & (offset >= 0):
++        nope_dim: tl.constexpr = HEAD_DIM - ROPE_DIM
++        dims = tl.arange(0, HEAD_DIM)
++        rotary_dims = tl.arange(0, ROPE_DIM)
++        weight = tl.load(norm_weight + dims).to(tl.float32)
++        # Preserve the rounding boundary between RMSNorm and partial RoPE.
++        value = tl.load(projected_kv + token * KV_TOKEN_STRIDE + dims).to(tl.float32)
++        inverse_rms = tl.rsqrt(tl.sum(value * value, axis=0) / HEAD_DIM + EPS)
++        normalized = (value * inverse_rms * weight).to(tl.bfloat16)
++        rotary = extract_slice(normalized, (nope_dim,), (ROPE_DIM,), (1,)).to(tl.float32)
++        cos_value = tl.load(cos + token * COS_TOKEN_STRIDE + rotary_dims).to(tl.float32)
++        sin_value = tl.load(sin + token * SIN_TOKEN_STRIDE + rotary_dims).to(tl.float32)
++        partner = tl.gather(rotary, rotary_dims ^ 1, 0)
++        rotated = rotary * cos_value + partner * sin_value * tl.where(rotary_dims % 2 == 0, -1.0, 1.0)
++
++        result = insert_slice(normalized, rotated.to(tl.bfloat16), (nope_dim,), (ROPE_DIM,), (1,))
++        target = cache + block * CACHE_BLOCK_STRIDE + offset * CACHE_TOKEN_STRIDE
++        tl.store(target + dims, result)
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _dsv41_rmsnorm_rope_cache_persistent_kernel(
++    projected_kv,
++    norm_weight,
++    cos,
++    sin,
++    cache,
++    slot_mapping,
++    num_tokens,
++    KV_TOKEN_STRIDE: tl.constexpr,
++    COS_TOKEN_STRIDE: tl.constexpr,
++    SIN_TOKEN_STRIDE: tl.constexpr,
++    SLOT_TOKEN_STRIDE: tl.constexpr,
++    CACHE_BLOCK_STRIDE: tl.constexpr,
++    CACHE_TOKEN_STRIDE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    ROPE_DIM: tl.constexpr,
++    EPS: tl.constexpr,
++):
++    nope_dim: tl.constexpr = HEAD_DIM - ROPE_DIM
++    dims = tl.arange(0, HEAD_DIM)
++    rotary_dims = tl.arange(0, ROPE_DIM)
++    weight = tl.load(norm_weight + dims).to(tl.float32)
++    for row_index in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
++        token = row_index.to(tl.int64)
++        slot_row = slot_mapping + token * SLOT_TOKEN_STRIDE
++        block = tl.load(slot_row).to(tl.int64)
++        offset = tl.load(slot_row + 1).to(tl.int64)
++        valid = (block >= 0) & (offset >= 0)
++        cache_row = cache + tl.where(valid, block * CACHE_BLOCK_STRIDE + offset * CACHE_TOKEN_STRIDE, 0)
++
++        value = tl.load(projected_kv + token * KV_TOKEN_STRIDE + dims).to(tl.float32)
++        inverse_rms = tl.rsqrt(tl.sum(value * value, axis=0) / HEAD_DIM + EPS)
++        normalized = (value * inverse_rms * weight).to(tl.bfloat16)
++        rotary = extract_slice(normalized, (nope_dim,), (ROPE_DIM,), (1,)).to(tl.float32)
++        cos_value = tl.load(cos + token * COS_TOKEN_STRIDE + rotary_dims).to(tl.float32)
++        sin_value = tl.load(sin + token * SIN_TOKEN_STRIDE + rotary_dims).to(tl.float32)
++        partner = tl.gather(rotary, rotary_dims ^ 1, 0)
++        rotated = rotary * cos_value + partner * sin_value * tl.where(rotary_dims % 2 == 0, -1.0, 1.0)
++
++        tl.store(cache_row + dims, normalized, valid & (dims < nope_dim))
++        tl.store(cache_row + nope_dim + rotary_dims, rotated, valid)
++
++
++def dsv41_rmsnorm_rope_cache(
++    projected_kv: torch.Tensor,
++    norm_weight: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    cache: torch.Tensor,
++    slot_mapping: torch.Tensor,
++    eps: float,
++    nope_dim: int,
++    *,
++    rowwise: bool = False,
++) -> bool:
++    """Write normalized and rotated KV in place, or return False for unsupported inputs.
++
++    Set rowwise for A3 small decode batches to launch one program per row.
++    Fusion supports 448 NoPE and 64 RoPE dimensions. The physical
++    ``[block, offset]`` coordinates must be in bounds and unique when valid.
++    A negative coordinate masks the entire store. The cache uses its actual
++    block and row strides. A valid empty batch succeeds without launching.
++    """
++    if (
++        nope_dim != HEAD_DIM - ROPE_DIM
++        or not isinstance(cache, torch.Tensor)
++        or cache.device.type != "npu"
++        or cache.dtype != torch.bfloat16
++        or cache.ndim != 4
++        or cache.shape[-2:] != (1, HEAD_DIM)
++        or cache.stride(-1) != 1
++    ):
++        return False
++
++    device = cache.device
++    if (
++        not isinstance(norm_weight, torch.Tensor)
++        or norm_weight.shape != (HEAD_DIM,)
++        or norm_weight.device != device
++        or not norm_weight.is_contiguous()
++        or projected_kv.ndim != 2
++        or projected_kv.dtype != torch.bfloat16
++        or projected_kv.device != device
++        or projected_kv.shape[1] != HEAD_DIM
++        or projected_kv.stride(1) != 1
++    ):
++        return False
++
++    num_tokens = projected_kv.shape[0]
++    for rotary in (cos, sin):
++        if (
++            rotary.ndim < 2
++            or rotary.shape[0] < num_tokens
++            or rotary.shape[-1] != ROPE_DIM
++            or rotary.stride(-1) != 1
++            or rotary.device != device
++        ):
++            return False
++    if (
++        slot_mapping.ndim != 2
++        or slot_mapping.shape[0] < num_tokens
++        or slot_mapping.shape[1] != 2
++        or slot_mapping.device != device
++        or slot_mapping.dtype not in (torch.int32, torch.int64)
++        or slot_mapping.stride(1) != 1
++    ):
++        return False
++
++    if rowwise and num_tokens:
++        _dsv41_rmsnorm_rope_cache_row_kernel[(num_tokens,)](
++            projected_kv,
++            norm_weight,
++            cos,
++            sin,
++            cache.squeeze(-2),
++            slot_mapping,
++            projected_kv.stride(0),
++            cos.stride(0),
++            sin.stride(0),
++            slot_mapping.stride(0),
++            cache.stride(0),
++            cache.stride(1),
++            HEAD_DIM,
++            ROPE_DIM,
++            eps,
++            enable_fp_fusion=False,
++        )
++    elif num_tokens:
++        init_device_properties_triton()
++        programs = min(num_tokens, get_vectorcore_num())
++        _dsv41_rmsnorm_rope_cache_persistent_kernel[(programs,)](
++            projected_kv,
++            norm_weight,
++            cos,
++            sin,
++            cache.squeeze(-2),
++            slot_mapping,
++            num_tokens,
++            projected_kv.stride(0),
++            cos.stride(0),
++            sin.stride(0),
++            slot_mapping.stride(0),
++            cache.stride(0),
++            cache.stride(1),
++            HEAD_DIM,
++            ROPE_DIM,
++            eps,
++            enable_fp_fusion=False,
++        )
++    return True
+diff --git a/vllm_ascend/ops/triton/engram_hash.py b/vllm_ascend/ops/triton/engram_hash.py
+index 30335afc7..d2381e2c7 100644
+--- a/vllm_ascend/ops/triton/engram_hash.py
++++ b/vllm_ascend/ops/triton/engram_hash.py
+@@ -92,10 +92,11 @@ def _hash_ids_kernel(
+     WRITE_MASK: tl.constexpr = False,
+     BLOCKED_MASK: tl.constexpr = False,
+     LAYER_FIRST: tl.constexpr = False,
++    PAIR_LAYERS: tl.constexpr = False,
+ ):
+     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
+     layer = tl.program_id(1)
+-    num_layers = tl.num_programs(1)
++    num_layers = 2 if PAIR_LAYERS else tl.num_programs(1)
+     valid = token < num_tokens
+     if HAS_VALID_COUNT:
+         valid_count = tl.load(valid_token_count_ptr)
+@@ -105,12 +106,17 @@ def _hash_ids_kernel(
+     # The request search lives in _engram_req_index_kernel (see its docstring).
+     req = tl.load(req_ids + token, valid, other=0).to(tl.int64)
+     chunk_idx = tl.load(query_start_loc + req * query_stride)
+-    chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
++    if PAIR_LAYERS:
++        chunk_idx = tl.where(chunk_idx < num_tokens, chunk_idx, num_tokens - 1).to(tl.int64)
++    else:
++        chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
+     chunk_start = tl.load(positions + chunk_idx * position_stride)
+     position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
+     head = tl.arange(0, BLOCK_H)
+     blocked = ~token_valid if HAS_VALID_COUNT else tl.full((BLOCK_T,), False, tl.int1)
+     rolling = tl.full((BLOCK_T,), 0, tl.int64)
++    if PAIR_LAYERS:
++        rolling_second = tl.full((BLOCK_T,), 0, tl.int64)
+     for shift in tl.static_range(MAX_NGRAM):
+         lookback = position - shift
+         in_batch = lookback >= chunk_start
+@@ -130,7 +136,10 @@ def _hash_ids_kernel(
+ 
+         col = chunk_start - 1 - lookback
+         in_window = token_valid & ~in_batch & (col >= 0) & (col < lookback_depth)
+-        col = tl.minimum(tl.maximum(col, 0), lookback_depth - 1)
++        if PAIR_LAYERS:
++            col = tl.where(in_window, col, 0)
++        else:
++            col = tl.minimum(tl.maximum(col, 0), lookback_depth - 1)
+         window_token = tl.load(
+             lookback_token_ids + req * lookback_row_stride + col * lookback_col_stride,
+             in_window,
+@@ -170,18 +179,22 @@ def _hash_ids_kernel(
+         value = tl.where(blocked, pad_id, source)
+         multiplier = tl.load(multipliers + layer * MAX_NGRAM + shift)
+         rolling ^= value * multiplier
++        if PAIR_LAYERS:
++            rolling_second ^= value * tl.load(multipliers + MAX_NGRAM + shift)
+         if shift > 0:
+             col = (shift - 1) * num_heads + head
+-            param_offset = layer * (MAX_NGRAM - 1) * num_heads + col
+-            prime = tl.load(primes + param_offset, head < num_heads, other=1)
+-            offset = tl.load(offsets + param_offset, head < num_heads, other=0)
+-            hashed = rolling[:, None] % prime[None, :] + offset[None, :]
+-            if LAYER_FIRST:
+-                out_offset = (layer * num_tokens + token.to(tl.int64))[:, None] * ((MAX_NGRAM - 1) * num_heads) + col[
+-                    None, :
+-                ]
+-            else:
+-                out_offset = (token.to(tl.int64) * num_layers + layer)[:, None] * ((MAX_NGRAM - 1) * num_heads) + col[
+-                    None, :
+-                ]
+-            tl.store(output + out_offset, hashed, valid[:, None] & (head < num_heads))
++            width = (MAX_NGRAM - 1) * num_heads
++            for idx in tl.static_range(2 if PAIR_LAYERS else 1):
++                current = layer + idx
++                partial = rolling
++                if idx == 1:
++                    partial = rolling_second
++                param_offset = current * width + col
++                prime = tl.load(primes + param_offset, head < num_heads, other=1)
++                offset = tl.load(offsets + param_offset, head < num_heads, other=0)
++                hashed = partial[:, None] % prime[None, :] + offset[None, :]
++                if LAYER_FIRST:
++                    row = current * num_tokens + token.to(tl.int64)
++                else:
++                    row = token.to(tl.int64) * num_layers + current
++                tl.store(output + row[:, None] * width + col[None, :], hashed, valid[:, None] & (head < num_heads))
+diff --git a/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py b/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
+index 54e7a160f..4551bc35e 100644
+--- a/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
++++ b/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
+@@ -38,9 +38,12 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
+     DSparkContextChunk,
+     initialize_draft_context_chunk,
+ )
++from vllm_ascend.ops.triton.dspark_nan_to_neginf import dspark_nan_to_neginf
+ from vllm_ascend.utils import (
++    AscendDeviceType,
+     can_force_lockstep_draft_without_dp_sync,
+     embedding_tp_enable,
++    get_ascend_device_type,
+     lmhead_tp_enable,
+     lmhead_tp_max_num_logits,
+ )
+@@ -77,6 +80,30 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+     # override, upstream sampling logic untouched).
+     _lmhead_tp_sample_draft_supported = True
+ 
++    def _sample_logits(
++        self,
++        logits: torch.Tensor,
++        idx_map: torch.Tensor,
++        sample_pos: torch.Tensor,
++        step: int,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        if (
++            self.draft_logits is None
++            and bias is None
++            and logits.ndim == 2
++            and 0 < logits.shape[0] <= 32
++            and logits.shape[1] == 129280
++            and logits.dtype == torch.bfloat16
++            and logits.is_contiguous()
++            and logits.device.type == "npu"
++            and getattr(self.model, "draft_id_to_target_id", None) is None
++            and get_ascend_device_type() == AscendDeviceType.A3
++        ):
++            self._maybe_predict_acceptance(logits, idx_map, self._step_cols[step])
++            return self.model.map_draft_to_target(dspark_nan_to_neginf(logits).argmax(dim=-1))
++        return super()._sample_logits(logits, idx_map, sample_pos, step, bias)
++
+     def supports_batch_sharded_draft_logits(self) -> bool:
+         # NPU draft-logits kernels index the cache by request state.
+         return False
