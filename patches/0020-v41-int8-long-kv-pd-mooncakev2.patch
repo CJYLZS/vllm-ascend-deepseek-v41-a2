@@ -1,0 +1,14 @@
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -979,7 +979,10 @@
+                 raise ValueError(f"{option} requires an Ascend A2 or A3 device.")
+             parallel = vc.parallel_config
+             _kv_transfer = vc.kv_transfer_config
+-            _kv_transfer_ok = _kv_transfer is not None and getattr(_kv_transfer, "kv_connector", None) == "AscendStoreConnector"
++            _kv_transfer_ok = _kv_transfer is not None and getattr(_kv_transfer, "kv_connector", None) in (
++                "AscendStoreConnector",
++                "MooncakeConnectorV2",
++            )
+             _attn_backend = getattr(getattr(vc, "attention_config", None), "backend", None)
+             if _attn_backend is not None and str(_attn_backend).rsplit(".", 1)[-1] == "FLASHMLA_MEGA_ATTN_DSV41":
+                 raise ValueError(f"{option} is incompatible with the FLASHMLA_MEGA_ATTN_DSV41 backend.")

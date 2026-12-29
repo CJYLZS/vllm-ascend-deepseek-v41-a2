@@ -1,9 +1,10 @@
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
-@@ -86,6 +86,143 @@
+@@ -86,6 +86,144 @@
  
  V41_METADATA_BUFFER_SIZE = 1024
  
++import os
 +# Fused interleave partial-RoPE + BF16 SWA paged scatter (Triton, M-gated).
 +# Default ON for M <= 32 (decode c=1..4 at SPEC_TOKENS=5); above the gate
 +# falls back to production _apply_rotary + scatter_cache_sk (zero overhead
@@ -144,7 +145,7 @@
  
  @eager_break_during_capture
  def dsa_v41_forward(
-@@ -508,8 +645,19 @@
+@@ -508,8 +646,19 @@
          if hidden_states.shape[0] == 0:
              return
          cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
@@ -166,7 +167,7 @@
          if self.role.is_kv_source:
              self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
  
-@@ -552,15 +700,28 @@
+@@ -552,15 +701,28 @@
                      q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
                  else:
                      q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
@@ -200,7 +201,7 @@
          if finish_swa_cache_write is not None:
              finish_swa_cache_write()
          prepared_indexer = None
-@@ -701,12 +862,19 @@
+@@ -701,12 +863,19 @@
          main_stream.wait_event(kv_matmul_done)
          with npu_stream_switch(aux_stream):
              aux_stream.wait_event(part3_start)

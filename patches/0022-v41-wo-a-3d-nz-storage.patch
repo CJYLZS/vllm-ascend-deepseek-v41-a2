@@ -1,0 +1,17 @@
+diff --git a/vllm_ascend/ops/linear.py b/vllm_ascend/ops/linear.py
+index 5b1d3741c..8af6061b1 100644
+--- a/vllm_ascend/ops/linear.py
++++ b/vllm_ascend/ops/linear.py
+@@ -133,8 +133,10 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
+         # This also covers dummy loading, where weight_loader never runs.
+         if _should_reshape_wo_a_to_3d(layer.prefix, layer.weight.data.dtype) and layer.weight.data.ndim == 2:
+             weight = layer.weight.data.view(layer.n_local_groups, layer.o_lora_rank, -1).transpose(2, 1).contiguous()
+-            # Direct reload restores the 2D view on the storage captured by ACLGraph.
+-            replace_parameter(layer, "weight", weight)
++            # Keep fresh 3D NPUStorageDesc before FRACTAL_NZ cast (weight_nz_mode=2):
++            # replace_parameter() reuses old 2D storage via set_(), causing npu_format_cast
++            # to emit 4D NZ storage instead of 5D, failing aclnnTransposeBatchMatMulWeightNz.
++            layer.weight.data = weight
+ 
+         keep_nd_weight = _should_keep_nd_for_compatibility_weight(layer.weight.data)
+         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)

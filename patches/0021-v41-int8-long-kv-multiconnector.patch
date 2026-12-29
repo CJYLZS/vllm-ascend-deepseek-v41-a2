@@ -1,0 +1,27 @@
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 9d6bef007..bd658a971 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -979,10 +979,18 @@ class AscendConfig:
+                 raise ValueError(f"{option} requires an Ascend A2 or A3 device.")
+             parallel = vc.parallel_config
+             _kv_transfer = vc.kv_transfer_config
+-            _kv_transfer_ok = _kv_transfer is not None and getattr(_kv_transfer, "kv_connector", None) in (
+-                "AscendStoreConnector",
+-                "MooncakeConnectorV2",
+-            )
++            _allowed_connectors = ("AscendStoreConnector", "MooncakeConnectorV2")
++            _kv_name = getattr(_kv_transfer, "kv_connector", None) if _kv_transfer is not None else None
++            if _kv_name in _allowed_connectors:
++                _kv_transfer_ok = True
++            elif _kv_name == "MultiConnector":
++                _sub = (getattr(_kv_transfer, "kv_connector_extra_config", None) or {}).get("connectors") or []
++                _kv_transfer_ok = bool(_sub) and all(
++                    isinstance(c, dict) and c.get("kv_connector") in _allowed_connectors
++                    for c in _sub
++                )
++            else:
++                _kv_transfer_ok = False
+             _attn_backend = getattr(getattr(vc, "attention_config", None), "backend", None)
+             if _attn_backend is not None and str(_attn_backend).rsplit(".", 1)[-1] == "FLASHMLA_MEGA_ATTN_DSV41":
+                 raise ValueError(f"{option} is incompatible with the FLASHMLA_MEGA_ATTN_DSV41 backend.")
