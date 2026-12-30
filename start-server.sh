@@ -104,11 +104,6 @@ case "$PD_ROLE" in
   *) echo "FATAL: PD_ROLE=$PD_ROLE（应为 none/prefill/decode）" >&2; exit 2 ;;
 esac
 if [ "$PD_ROLE" != "none" ]; then
-  if [ "${KV_OFFLOAD:-0}" = "1" ]; then
-    echo "FATAL: PD_ROLE=$PD_ROLE 与 KV_OFFLOAD=1 互斥（MooncakeConnectorV2 与 AscendStoreConnector 不可同时启用）" >&2
-    exit 2
-  fi
-  KV_OFFLOAD=0
   if [ "$PD_ROLE" = "prefill" ]; then
     STATIC_KERNEL="${STATIC_KERNEL:-0}"
   fi
@@ -901,9 +896,41 @@ if [ "$PD_ROLE" != "none" ]; then
       -e "HCCL_SOCKET_IFNAME=$PD_NIC"
     )
   fi
-  PD_KT_JSON="{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"${PD_KV_ROLE}\",\"kv_port\":\"${PD_KV_PORT}\",\"engine_id\":\"${PD_ENGINE_ID}\",\"kv_connector_extra_config\":{\"prefill\":{\"dp_size\":1,\"tp_size\":${PD_PREFILL_TP}},\"decode\":{\"dp_size\":1,\"tp_size\":${PD_DECODE_TP}}}}"
+  PD_PULL_MODE="${PD_PULL_TRANSFER_MODE:-}"
+  PD_MC_EXTRA="{\"prefill\":{\"dp_size\":1,\"tp_size\":${PD_PREFILL_TP}},\"decode\":{\"dp_size\":1,\"tp_size\":${PD_DECODE_TP}}"
+  if [ -n "$PD_PULL_MODE" ]; then
+    case "$PD_PULL_MODE" in
+      batch|request) PD_MC_EXTRA="${PD_MC_EXTRA},\"pull_transfer_mode\":\"${PD_PULL_MODE}\"" ;;
+      *) echo "FATAL: PD_PULL_TRANSFER_MODE=$PD_PULL_MODE（应为 batch/request）" >&2; exit 2 ;;
+    esac
+  fi
+  PD_MC_EXTRA="${PD_MC_EXTRA}}"
+  if [ "${KV_ACTIVE:-0}" = "1" ]; then
+    # MultiConnector: MooncakeConnectorV2 (P->D) + AscendStoreConnector (shared MemCache pool)
+    KV_ARGS=()
+    if [ "$KV_PROTOCOL" = "device_rdma" ]; then
+      PD_ENVS+=(-e "HCCL_INTRA_ROCE_ENABLE=${HCCL_INTRA_ROCE_ENABLE:-1}")
+    fi
+    if [ "$PD_ROLE" = "prefill" ]; then
+      PD_LOOKUP_RPC="${PD_KV_LOOKUP_RPC_PORT:-0}"
+      PD_STORE_EXTRA="{\"backend\":\"memcache\",\"lookup_rpc_port\":\"${PD_LOOKUP_RPC}\",\"use_layerwise\":false}"
+    else
+      PD_LOOKUP_RPC="${PD_KV_LOOKUP_RPC_PORT:-1}"
+      PD_SAVE_DEC="${PD_SAVE_DECODE_CACHE:-1}"
+      case "$PD_SAVE_DEC" in
+        1|true|True)   PD_SAVE_DEC=true ;;
+        0|false|False) PD_SAVE_DEC=false ;;
+        *) echo "FATAL: PD_SAVE_DECODE_CACHE=$PD_SAVE_DEC（应为 0/1）" >&2; exit 2 ;;
+      esac
+      PD_STORE_EXTRA="{\"backend\":\"memcache\",\"lookup_rpc_port\":\"${PD_LOOKUP_RPC}\",\"save_decode_cache\":${PD_SAVE_DEC},\"use_layerwise\":false}"
+    fi
+    PD_KT_JSON="{\"kv_connector\":\"MultiConnector\",\"kv_role\":\"${PD_KV_ROLE}\",\"engine_id\":\"${PD_ENGINE_ID}\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"${PD_KV_ROLE}\",\"kv_port\":\"${PD_KV_PORT}\",\"kv_connector_extra_config\":${PD_MC_EXTRA}},{\"kv_connector\":\"AscendStoreConnector\",\"kv_role\":\"${PD_KV_ROLE}\",\"kv_connector_extra_config\":${PD_STORE_EXTRA}}]}}"
+    echo "[start] pd_role=$PD_ROLE MultiConnector(MooncakeV2:${PD_KV_PORT} + AscendStore/memcache lookup=${PD_LOOKUP_RPC}) engine_id=$PD_ENGINE_ID"
+  else
+    PD_KT_JSON="{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"${PD_KV_ROLE}\",\"kv_port\":\"${PD_KV_PORT}\",\"engine_id\":\"${PD_ENGINE_ID}\",\"kv_connector_extra_config\":${PD_MC_EXTRA}}"
+    echo "[start] pd_role=$PD_ROLE kv_port=$PD_KV_PORT engine_id=$PD_ENGINE_ID prefill_tp=$PD_PREFILL_TP decode_tp=$PD_DECODE_TP"
+  fi
   PD_ARGS=(--kv-transfer-config "$PD_KT_JSON")
-  echo "[start] pd_role=$PD_ROLE kv_port=$PD_KV_PORT engine_id=$PD_ENGINE_ID prefill_tp=$PD_PREFILL_TP decode_tp=$PD_DECODE_TP"
 fi
 
 RUN_ARGS=(

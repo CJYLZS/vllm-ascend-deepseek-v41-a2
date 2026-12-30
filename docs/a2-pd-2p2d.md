@@ -147,7 +147,29 @@ python3 bench/bench_pd.py \
 
 ---
 
-## 4. 常用运维与一键回退
+## 4. 可选：跨机共享 MemCache Host RAM KV 池（`MultiConnector`）
+
+通过 `pd/cluster.env` 可按需开启跨机共享 Host RAM KV 池（`MooncakeConnectorV2` + `AscendStoreConnector/memcache` 组合，依赖 `0014` + `0020` + `0021` 补丁，默认关闭）：
+
+```bash
+# pd/cluster.env
+PD_PULL_TRANSFER_MODE="batch"   # Decode 拉取模式：request（默认）或 batch
+P_KV_OFFLOAD="1"                # 开启 P1/P2 跨机共享 MemCache 池（2P × 8 × 16 GiB = 256 GiB）
+D_KV_OFFLOAD="0"                # 开启 D1/D2 回写（save_decode_cache=true）需驱动 HDK >= 26.1.0
+KV_META_HOST="10.0.0.11"        # MetaService 所在节点 IP（由该节点自动拉起 dsv41-pd-mmc-meta）
+KV_PROTOCOL="device_rdma"       # A2 跨机推荐 device_rdma（NPU RoCE）；备选 host_tcp
+KV_DRAM_GB="16"                 # 每 rank Host RAM 容量（TP=8 时整机 128 GiB）
+PD_SAVE_DECODE_CACHE="1"        # D_KV_OFFLOAD=1 时生效
+```
+
+- **4×8 910B4 实测验证**（`P_KV_OFFLOAD=1`、`device_rdma`、`16 GiB/rank`、`HDK 25.5.6`）：
+  - `P1 + P2` 16 rank 零报错注册 **`256 GiB`** 共享 DRAM 池；
+  - 跨机 PUT → GET 验证（`P1` 写入从未见过的 `16K` prompt → `P2` 直接拉取）：`P1` 冷算 `1.364s` → `P2` 跨机命中 **`16,000 / 16,048` tokens（100% 完整块）** 仅 **`0.412s`（`3.31×` 提速）**；Proxy 全链路续写 32 tokens **`0.861s`**。
+  - **驱动要求**：`D_KV_OFFLOAD=1`（Decode 侧 `AscendStoreConnector` + `save_decode_cache=true`）在 A2/A3 上需要 **`HDK >= 26.1.0`**；低版本驱动仅开 `P_KV_OFFLOAD=1` 即可。
+
+---
+
+## 5. 常用运维与一键回退
 
 ```bash
 bash start-pd.sh status        # 查看当前节点 PD 容器与 NPU HBM

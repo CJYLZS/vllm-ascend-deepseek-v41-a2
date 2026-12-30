@@ -36,6 +36,8 @@ KV_OFFLOAD="${KV_OFFLOAD:-0}"              # 1 = 挂 AscendStoreConnector + memc
 KV_DRAM_GB="${KV_DRAM_GB:-16}"              # ★ 每 rank 的 DRAM 池，不是整机
 KV_PROTOCOL="${KV_PROTOCOL:-host_shm}"     # 见 validate 里的实测说明，别随便改
 KV_WORLD_SIZE="${KV_WORLD_SIZE:-256}"      # 可登记的总 rank 上限；改了要重启 meta
+KV_META_HOST="${KV_META_HOST:-127.0.0.1}"  # 跨机共享池时填 MetaService 所在节点 IP
+KV_START_META="${KV_START_META:-1}"        # 1=本机确保/拉起 MetaService；0=连接远端 MetaService
 KV_META_NAME="${KV_META_NAME:-${NAME:-dsv41-rc2}-mmc-meta}"
 KV_META_PORT="${KV_META_PORT:-5100}"
 KV_STORE_PORT="${KV_STORE_PORT:-6100}"
@@ -99,14 +101,10 @@ kv_offload_plan() {
     *) echo "FATAL: KV_HUGEPAGES=$KV_HUGEPAGES（应为 auto|1|0）" >&2; exit 2 ;;
   esac
   case "$KV_PROTOCOL" in
-    host_shm) ;;
+    host_shm|host_tcp|device_rdma) ;;
     host_rdma)
-      echo "[kv] 警告：host_rdma 在本镜像上不可用 —— libmf_hybm_accoffload.so 是 0 字节，" >&2
-      echo "[kv]       ExtendLibrary 加载失败（-6）。实测只有 host_shm 能 8/8 起来。" >&2 ;;
-    device_rdma)
-      echo "[kv] 警告：device_rdma 单 rank 能过、8 rank 必 segfault（RaSocketBatchConnect）。" >&2
-      echo "[kv]       别用单 rank 的结论外推；默认值是 host_shm。" >&2 ;;
-    *) echo "FATAL: 未知 KV_PROTOCOL=$KV_PROTOCOL（host_shm|host_rdma|device_rdma）" >&2; exit 2 ;;
+      echo "[kv] 警告：host_rdma 需要宿主机 RDMA 网卡与完整 libmf_hybm_accoffload.so；若失败请改用 device_rdma 或 host_tcp。" >&2 ;;
+    *) echo "FATAL: 未知 KV_PROTOCOL=$KV_PROTOCOL（host_shm|host_tcp|device_rdma|host_rdma）" >&2; exit 2 ;;
   esac
 
   local machine
@@ -115,8 +113,8 @@ kv_offload_plan() {
   mkdir -p "$KV_CONF_DIR"
   # 引擎侧：dram.size 是**每 rank**，8 卡要 ×8 内存（8 卡 2GB ⇒ 整机 16GB）
   cat > "$KV_CONF_DIR/mmc-local.conf" <<EOF
-ock.mmc.meta_service_url = tcp://127.0.0.1:${KV_META_PORT}
-ock.mmc.local_service.config_store_url = tcp://127.0.0.1:${KV_STORE_PORT}
+ock.mmc.meta_service_url = tcp://${KV_META_HOST}:${KV_META_PORT}
+ock.mmc.local_service.config_store_url = tcp://${KV_META_HOST}:${KV_STORE_PORT}
 ock.mmc.log_level = info
 ock.mmc.local_service.world_size = ${KV_WORLD_SIZE}
 ock.mmc.local_service.protocol = ${KV_PROTOCOL}
@@ -124,9 +122,9 @@ ock.mmc.local_service.dram.size = ${KV_DRAM_GB}GB
 EOF
   # MetaService 侧：metrics_url 供起服后核对池容量（memcache_total_capacity_bytes）
   cat > "$KV_CONF_DIR/mmc-meta.conf" <<EOF
-ock.mmc.meta_service_url = tcp://127.0.0.1:${KV_META_PORT}
-ock.mmc.meta_service.config_store_url = tcp://127.0.0.1:${KV_STORE_PORT}
-ock.mmc.meta_service.metrics_url = http://127.0.0.1:${KV_METRICS_PORT}
+ock.mmc.meta_service_url = tcp://${KV_META_HOST}:${KV_META_PORT}
+ock.mmc.meta_service.config_store_url = tcp://${KV_META_HOST}:${KV_STORE_PORT}
+ock.mmc.meta_service.metrics_url = http://${KV_META_HOST}:${KV_METRICS_PORT}
 ock.mmc.log_level = info
 EOF
 
@@ -145,7 +143,7 @@ EOF
   esac
 
   KV_ACTIVE=1
-  KV_ENVS=(-e MMC_LOCAL_CONFIG_PATH="$KV_CONF_IN_CT/mmc-local.conf")
+  KV_ENVS=(-e MMC_LOCAL_CONFIG_PATH="$KV_CONF_IN_CT/mmc-local.conf" -e PYTHONHASHSEED=0)
   KV_MOUNTS=(-v "$KV_CONF_DIR:$KV_CONF_IN_CT:ro")
   if [ "$hp_mount" = "1" ]; then
     KV_MOUNTS+=(-v /dev/hugepages:/dev/hugepages)
@@ -178,7 +176,7 @@ EOF
 
   echo "[kv] kv_offload=1 protocol=$KV_PROTOCOL dram=${KV_DRAM_GB}GB/rank (整机 ${machine}GB，${TP:-8} rank) hugepages=$hp_status"
   echo "[kv]            conf=$KV_CONF_DIR/mmc-local.conf -> $KV_CONF_IN_CT/mmc-local.conf"
-  echo "[kv]            meta=$KV_META_NAME :$KV_META_PORT/:$KV_STORE_PORT/:$KV_METRICS_PORT"
+  echo "[kv]            meta=$KV_META_NAME ($KV_META_HOST:$KV_META_PORT/:$KV_STORE_PORT/:$KV_METRICS_PORT, start_meta=$KV_START_META)"
 }
 
 # MRV2 抢占恢复后若不清 _preempted_req_ids，下一次 RUNNING delta 会走抢占分支、
@@ -233,6 +231,20 @@ kv_offload_ensure_meta() {
   [ "${KV_ACTIVE:-0}" = "1" ] || return 0
   local running meta_conf meta_ports want_ports miss p
 
+  if [ "${KV_START_META:-1}" = "0" ]; then
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+      echo "[kv] DRY_RUN：将连接远端 MetaService ($KV_META_HOST:$KV_META_PORT/:$KV_METRICS_PORT)"
+      return 0
+    fi
+    if ! curl -sf --max-time 3 "http://${KV_META_HOST}:${KV_METRICS_PORT}/metrics" >/dev/null 2>&1; then
+      echo "FATAL: 远端 MetaService 不可达（http://${KV_META_HOST}:${KV_METRICS_PORT}/metrics）" >&2
+      echo "       请先在 MetaService 节点启动 meta 容器。" >&2
+      exit 6
+    fi
+    echo "[kv] 远端 MetaService 就绪：http://${KV_META_HOST}:${KV_METRICS_PORT}/metrics"
+    return 0
+  fi
+
   running="$(docker inspect -f '{{.State.Running}}' "$KV_META_NAME" 2>/dev/null || true)"
   if [ "$running" = "true" ]; then
     # 复用前必须确认它监听的端口和刚写的 local conf 一致，否则引擎会连到
@@ -246,7 +258,7 @@ kv_offload_ensure_meta() {
     meta_ports=""
     if [ -n "$meta_conf" ]; then
       meta_ports=$(docker exec "$KV_META_NAME" cat "$meta_conf" 2>/dev/null \
-                   | sed -n 's/.*tcp:\/\/127\.0\.0\.1:\([0-9]*\).*/\1/p;s#.*metrics_url.*:\([0-9]*\).*#\1#p' \
+                   | sed -n 's/.*tcp:\/\/[^:]*:\([0-9]*\).*/\1/p;s#.*metrics_url.*:\([0-9]*\).*#\1#p' \
                    | sort -u | paste -sd, -)
     fi
     if [ -z "$meta_ports" ]; then
@@ -295,7 +307,9 @@ kv_offload_ensure_meta() {
   docker rm -f "$KV_META_NAME" >/dev/null 2>&1 || true
   echo "[kv] 启动 meta 容器 $KV_META_NAME"
   # --restart unless-stopped：meta 必须比引擎活得久，否则引擎侧登记全丢
+  # --security-opt seccomp=unconfined avoids glibc clone3 EPERM on older kernels (e.g. EulerOS 5.10).
   docker run -d --name "$KV_META_NAME" --network host --restart unless-stopped \
+    --security-opt seccomp=unconfined \
     -e MMC_META_CONFIG_PATH="$KV_CONF_IN_CT/mmc-meta.conf" \
     -v "$KV_CONF_DIR:$KV_CONF_IN_CT:ro" \
     --entrypoint bash "$IMAGE" -c \
@@ -304,7 +318,7 @@ kv_offload_ensure_meta() {
   # 等 metrics 端口。起不来就别浪费 9 分钟去起 vllm。
   local ok=0 _
   for _ in $(seq 1 60); do
-    if curl -sf --max-time 2 "http://127.0.0.1:${KV_METRICS_PORT}/metrics" >/dev/null 2>&1; then ok=1; break; fi
+    if curl -sf --max-time 2 "http://${KV_META_HOST}:${KV_METRICS_PORT}/metrics" >/dev/null 2>&1; then ok=1; break; fi
     sleep 1
   done
   if [ "$ok" != "1" ]; then

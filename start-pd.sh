@@ -26,15 +26,16 @@ if [ ! -f "$ENV_FILE" ]; then
   exit 2
 fi
 # shellcheck disable=SC1090
+set -a
 source "$ENV_FILE"
+set +a
 
 NIC_EFF="${PD_NIC:-$NIC_NAME}"
 DRY_RUN="${DRY_RUN:-0}"
-
-export IMAGE MODEL SERVED_NAME MAXLEN GPU_UTIL NUM_GPU_BLOCKS_OVERRIDE INT8_LONG_KV
-export RUNTIME_ROOT SRC_DIR CACHE_DIR
-export MC_TRANSFER_TIMEOUT VLLM_MOONCAKE_CONNECTOR_TIMEOUT
-export DRY_RUN
+KV_OFFLOAD="${KV_OFFLOAD:-0}"
+KV_META_HOST="${KV_META_HOST:-$P1_IP}"
+KV_META_NAME="${KV_META_NAME:-dsv41-pd-mmc-meta}"
+export KV_OFFLOAD KV_META_HOST KV_META_NAME DRY_RUN
 
 case "$ACTION" in
   prepare)
@@ -46,7 +47,9 @@ case "$ACTION" in
     ;;
   p1)
     export PD_ROLE=prefill
-    export KV_OFFLOAD=0
+    export KV_OFFLOAD="${P_KV_OFFLOAD:-$KV_OFFLOAD}"
+    export KV_START_META="$([ "$KV_META_HOST" = "$P1_IP" ] && echo 1 || echo 0)"
+    export PD_KV_LOOKUP_RPC_PORT="${P1_LOOKUP_RPC_PORT:-0}"
     export STATIC_KERNEL="${STATIC_KERNEL:-0}"
     export GPU_UTIL="${P_GPU_UTIL:-0.88}"
     export NUM_GPU_BLOCKS_OVERRIDE="${P_NUM_GPU_BLOCKS_OVERRIDE:-48000}"
@@ -60,7 +63,9 @@ case "$ACTION" in
     ;;
   p2)
     export PD_ROLE=prefill
-    export KV_OFFLOAD=0
+    export KV_OFFLOAD="${P_KV_OFFLOAD:-$KV_OFFLOAD}"
+    export KV_START_META="$([ "$KV_META_HOST" = "$P2_IP" ] && echo 1 || echo 0)"
+    export PD_KV_LOOKUP_RPC_PORT="${P2_LOOKUP_RPC_PORT:-0}"
     export STATIC_KERNEL="${STATIC_KERNEL:-0}"
     export GPU_UTIL="${P_GPU_UTIL:-0.88}"
     export NUM_GPU_BLOCKS_OVERRIDE="${P_NUM_GPU_BLOCKS_OVERRIDE:-48000}"
@@ -74,7 +79,9 @@ case "$ACTION" in
     ;;
   d1)
     export PD_ROLE=decode
-    export KV_OFFLOAD=0
+    export KV_OFFLOAD="${D_KV_OFFLOAD:-$KV_OFFLOAD}"
+    export KV_START_META="$([ "$KV_META_HOST" = "$D1_IP" ] && echo 1 || echo 0)"
+    export PD_KV_LOOKUP_RPC_PORT="${D1_LOOKUP_RPC_PORT:-1}"
     export STATIC_KERNEL="${STATIC_KERNEL:-1}"
     export GPU_UTIL="${D_GPU_UTIL:-0.92}"
     export NUM_GPU_BLOCKS_OVERRIDE="${D_NUM_GPU_BLOCKS_OVERRIDE:-60000}"
@@ -88,7 +95,9 @@ case "$ACTION" in
     ;;
   d2)
     export PD_ROLE=decode
-    export KV_OFFLOAD=0
+    export KV_OFFLOAD="${D_KV_OFFLOAD:-$KV_OFFLOAD}"
+    export KV_START_META="$([ "$KV_META_HOST" = "$D2_IP" ] && echo 1 || echo 0)"
+    export PD_KV_LOOKUP_RPC_PORT="${D2_LOOKUP_RPC_PORT:-1}"
     export STATIC_KERNEL="${STATIC_KERNEL:-1}"
     export GPU_UTIL="${D_GPU_UTIL:-0.92}"
     export NUM_GPU_BLOCKS_OVERRIDE="${D_NUM_GPU_BLOCKS_OVERRIDE:-60000}"
@@ -142,13 +151,19 @@ case "$ACTION" in
     exec bash "$HERE/start-server.sh" "$@"
     ;;
   status)
-    docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' | grep -E 'NAMES|dsv41-(p1|p2|d1|d2|pd-proxy|standalone)' || true
+    docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' | grep -E 'NAMES|dsv41-(p1|p2|d1|d2|pd-proxy|pd-mmc-meta|standalone)' || true
+    if [ "$KV_OFFLOAD" = "1" ] || [ "${P_KV_OFFLOAD:-0}" = "1" ] || [ "${D_KV_OFFLOAD:-0}" = "1" ]; then
+      echo "=== MemCache Meta ($KV_META_HOST:${KV_METRICS_PORT:-8100}) ==="
+      curl -sf --max-time 2 "http://${KV_META_HOST}:${KV_METRICS_PORT:-8100}/metrics" 2>/dev/null | grep -E '^(memcache_|mmc_)' | head -n 15 || echo "  (unreachable)"
+    fi
     if command -v npu-smi >/dev/null 2>&1; then
       npu-smi info | grep -E '^\| [0-7] |65536' || true
     fi
     ;;
   stop)
-    for cname in dsv41-p1 dsv41-p2 dsv41-d1 dsv41-d2 dsv41-pd-proxy dsv41-standalone; do
+    _stop_list="dsv41-p1 dsv41-p2 dsv41-d1 dsv41-d2 dsv41-pd-proxy dsv41-standalone"
+    [ "${STOP_META:-0}" = "1" ] && _stop_list="$_stop_list $KV_META_NAME"
+    for cname in $_stop_list; do
       if docker ps -a --format '{{.Names}}' | grep -qx "$cname"; then
         echo "[pd] Stopping $cname..."
         docker rm -f "$cname" >/dev/null 2>&1 || true
