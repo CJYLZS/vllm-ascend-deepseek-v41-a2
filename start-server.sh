@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
-# start-server.sh —— 起 DeepSeek-V4.1-Flash（基座见 base.conf，本分支 = v0.34.0rc1）
+# start-server.sh —— 起 DeepSeek-V4.1-Flash（基座见 base.conf，本分支 = v0.35.0rc1）
+# A3（910C）请使用 scripts/prepare-a3-tree.sh 建树并参考 docs/A3.md 部署。
 #
 # 单机 8 卡（Ascend 910B3 / A2）已验证配置。参数取自一次真实在跑的服务
 # （docker inspect 逐项核对），不是从文档抄的。
@@ -21,6 +22,15 @@
 #                                      http://127.0.0.1:8000/health
 # =============================================================================
 set -euo pipefail
+
+DEVICE="${DEVICE:-a2}"
+case "${DEVICE,,}" in
+  a2|910b|910b3) ;;
+  a3|910c|9362)
+    echo "FATAL: start-server.sh 仅面向单机 8 卡 A2（910B3）；A3（910C）请使用 scripts/prepare-a3-tree.sh 建树并参考 docs/A3.md 部署。" >&2
+    exit 2 ;;
+  *) echo "FATAL: DEVICE=$DEVICE（应为 a2；A3 请见 docs/A3.md）" >&2; exit 2 ;;
+esac
 
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 

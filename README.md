@@ -4,6 +4,7 @@
 
 - **基座**：`vllm-ascend v0.35.0rc1`（`4ec488863`）、`vllm v0.35.0`（`4cc0dd4`）、CANN `9.3.0.P253`、Python `3.12.13`、`triton-ascend 3.6.0+dev20261215`、`memcache_hybrid 1.3.1`
 - **唯一配置源**：本目录 `base.conf`（历史基座分支 `v0340` / `v0320` / `v0300` / `v2` / `v1` 各自保留）
+- **Ascend A3（910C）参考**：基于 `v0.35.0rc1` 提供已验证补丁集与 1P1D 部署/实测记录，见 [`docs/A3.md`](docs/A3.md)、[`series.a3.conf`](series.a3.conf) 与 [`scripts/prepare-a3-tree.sh`](scripts/prepare-a3-tree.sh)
 
 ---
 
@@ -233,7 +234,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-默认包含 **18 个 `vllm-ascend` 补丁（`series.conf` 17 个 + 可选 `1001`）+ 2 个 `vllm` 侧补丁**，详细分类与上游 PR 跟踪见 [patches/MANIFEST.md](patches/MANIFEST.md)：
+A2 默认清单 [`series.conf`](series.conf) 包含 **20 个 `vllm-ascend` 补丁**（另含可选 `1001`）+ **2 个 `vllm` 侧补丁**；A3 清单 [`series.a3.conf`](series.a3.conf) 包含 **16 个 `vllm-ascend` 补丁**（15 个通用 + `0023`）。详细分类与上游 PR 跟踪见 [patches/MANIFEST.md](patches/MANIFEST.md)：
 
 | 补丁 | 作用 |
 |---|---|
@@ -254,7 +255,11 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 | `0017-v41-a2-ascendc-decode-kernels.patch` | A2 AscendC 算子套件（融合 `HcPost+HcPre+DynamicQuant+Router Gate`［`M≤4096` 分块流水 + `M≤96` 单 pass packed Sinkhorn］、EP8 W4A8 MoE、`Q_B+RoPE`、`FRACTAL_NZ` W8A8 `sd96`、AscendC `rope_scatter_a2` 及 `MoeInitRoutingV3` 量化复用；源码 `kernels/a2_decode/`） |
 | `0018-v41-qli-v2-a2-opt.patch` | `QuantLightningIndexerV2` A2 算子优化（AIV 向量化/缩窄排序与自适应 `s1BaseSize`） |
 | `0019-v41-a2-async-device-metadata.patch` | A2 图外异步 `TargetDeviceMetadata`（`ExternalEvent`）与 `replay_start` 跨组 SMLA 元数据去重 |
-| `1001-mm-encoder-data-parallel.patch` | V4.1 视觉编码器 TP 数据并行（`MM_ENCODER_PARALLEL=1`） |
+| `0020-v41-int8-long-kv-pd-mooncakev2.patch` | 放行 `MooncakeConnectorV2` 与 `int8_swa_bf16` 共存（PD 分离 KV 传输） |
+| `0021-v41-int8-long-kv-multiconnector.patch` | 放行 `AscendStoreConnector`/`MooncakeConnectorV2` `MultiConnector` 与 `int8_swa_bf16` 共存 |
+| `0022-v41-wo-a-3d-nz-storage.patch` | 修复 `weight_nz_mode=2` 下 3D `wo_a` 沿用旧 2D `NPUStorageDesc` 导致的存储维度报错 |
+| `0023-v41-a3-triton-decode-opts.patch` | **仅入 `series.a3.conf`**：A3（910C）Decode 融合 Triton 优化包（SWA cache / DSpark NaN / RoPE gather / C2 cache lengths / 双层 Engram hash） |
+| `1001-mm-encoder-data-parallel.patch` | V4.1 视觉编码器 TP 数据并行（可选，`MM_ENCODER_PARALLEL=1`） |
 | `vllm-ttft-cpu-opt.patch` | `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
 | `vllm.patch` | `deepseek_v41_encoding.py`：控制 token 零宽空格逃逸与空 developer content 保护 |
 
