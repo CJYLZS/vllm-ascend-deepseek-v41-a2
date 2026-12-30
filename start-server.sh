@@ -25,7 +25,7 @@ set -euo pipefail
 
 DEVICE="${DEVICE:-a2}"
 case "${DEVICE,,}" in
-  a2|910b|910b3) ;;
+  a2|910b|910b3|910b4|910b4-1) ;;
   a3|910c|9362)
     echo "FATAL: start-server.sh 仅面向单机 8 卡 A2（910B3）；A3（910C）请使用 scripts/prepare-a3-tree.sh 建树并参考 docs/A3.md 部署。" >&2
     exit 2 ;;
@@ -96,6 +96,23 @@ esac
 # 静态算子编译：1=开（默认，8K/128K decode ITL 再降 3.2~8.6%），0=关。
 # ★ enable_static_kernel=true 在 torch_npu 中会默认连带打开 enable_super_kernel=true，
 #   而 SuperKernel 对每个 60 层 FULL decode 图需 ~8 min 且不跨重启缓存；故默认显式关闭 SUPER_KERNEL=0。
+# ---- Optional PD disaggregation role (opt-in; default none = standalone) ---
+# PD_ROLE=none | prefill | decode
+PD_ROLE="${PD_ROLE:-none}"
+case "$PD_ROLE" in
+  none|prefill|decode) ;;
+  *) echo "FATAL: PD_ROLE=$PD_ROLE（应为 none/prefill/decode）" >&2; exit 2 ;;
+esac
+if [ "$PD_ROLE" != "none" ]; then
+  if [ "${KV_OFFLOAD:-0}" = "1" ]; then
+    echo "FATAL: PD_ROLE=$PD_ROLE 与 KV_OFFLOAD=1 互斥（MooncakeConnectorV2 与 AscendStoreConnector 不可同时启用）" >&2
+    exit 2
+  fi
+  KV_OFFLOAD=0
+  if [ "$PD_ROLE" = "prefill" ]; then
+    STATIC_KERNEL="${STATIC_KERNEL:-0}"
+  fi
+fi
 STATIC_KERNEL="${STATIC_KERNEL:-1}"
 case "$STATIC_KERNEL" in
   1|true|True)   STATIC_KERNEL=true ;;
@@ -844,6 +861,51 @@ if [ -n "$NUM_GPU_BLOCKS_OVERRIDE" ]; then
   EXTRA_KV_ARGS=(--num-gpu-blocks-override "$NUM_GPU_BLOCKS_OVERRIDE")
 fi
 
+PD_ENVS=()
+PD_ARGS=()
+COMP_ARGS=(--compilation-config "$COMPILATION_JSON")
+if [ "$PD_ROLE" != "none" ]; then
+  PD_PREFILL_TP="${PD_PREFILL_TP:-$TP}"
+  PD_DECODE_TP="${PD_DECODE_TP:-$TP}"
+  PD_ENGINE_ID="${PD_ENGINE_ID:-$NAME}"
+  PD_MC_TIMEOUT="${MC_TRANSFER_TIMEOUT:-120000}"
+  PD_MC_CONN_TIMEOUT="${VLLM_MOONCAKE_CONNECTOR_TIMEOUT:-1800}"
+  if [ "$PD_ROLE" = "prefill" ]; then
+    PD_KV_PORT="${PD_KV_PORT:-30001}"
+    PD_KV_ROLE="kv_producer"
+    SPEC_JSON="{\"method\":\"dspark\",\"num_speculative_tokens\":${SPEC_TOKENS},\"enforce_eager\":true}"
+    COMP_ARGS=(--enforce-eager)
+  else
+    PD_KV_PORT="${PD_KV_PORT:-30101}"
+    PD_KV_ROLE="kv_consumer"
+    SPEC_JSON="{\"method\":\"dspark\",\"num_speculative_tokens\":${SPEC_TOKENS},\"enforce_eager\":false}"
+    # Decode role keeps proven FULL_AND_PIECEWISE.
+    COMP_ARGS=(--compilation-config "$COMPILATION_JSON")
+  fi
+  [[ "$PD_KV_PORT" =~ ^[0-9]+$ ]] || { echo "FATAL: PD_KV_PORT=$PD_KV_PORT（应为整数）" >&2; exit 2; }
+  if [ "$PD_KV_PORT" -ge 20000 ] && [ "$PD_KV_PORT" -lt 28000 ]; then
+    echo "FATAL: PD_KV_PORT=$PD_KV_PORT 落在 ADXL 动态端口段 [20000, 28000)，请改为 30000+" >&2
+    exit 2
+  fi
+  PD_ENVS+=(
+    -e "MC_TRANSFER_TIMEOUT=$PD_MC_TIMEOUT"
+    -e "VLLM_MOONCAKE_CONNECTOR_TIMEOUT=$PD_MC_CONN_TIMEOUT"
+  )
+  if [ -n "${PD_LOCAL_IP:-}" ]; then
+    PD_ENVS+=(-e "HCCL_IF_IP=$PD_LOCAL_IP")
+  fi
+  if [ -n "${PD_NIC:-}" ]; then
+    PD_ENVS+=(
+      -e "GLOO_SOCKET_IFNAME=$PD_NIC"
+      -e "TP_SOCKET_IFNAME=$PD_NIC"
+      -e "HCCL_SOCKET_IFNAME=$PD_NIC"
+    )
+  fi
+  PD_KT_JSON="{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"${PD_KV_ROLE}\",\"kv_port\":\"${PD_KV_PORT}\",\"engine_id\":\"${PD_ENGINE_ID}\",\"kv_connector_extra_config\":{\"prefill\":{\"dp_size\":1,\"tp_size\":${PD_PREFILL_TP}},\"decode\":{\"dp_size\":1,\"tp_size\":${PD_DECODE_TP}}}}"
+  PD_ARGS=(--kv-transfer-config "$PD_KT_JSON")
+  echo "[start] pd_role=$PD_ROLE kv_port=$PD_KV_PORT engine_id=$PD_ENGINE_ID prefill_tp=$PD_PREFILL_TP decode_tp=$PD_DECODE_TP"
+fi
+
 RUN_ARGS=(
   --name "$NAME" --privileged --network host --shm-size 512g
   --device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3
@@ -868,6 +930,7 @@ RUN_ARGS=(
   "${PASSTHRU_ENVS[@]}"
   "${KV_ENVS[@]}"
   "${FEATURE_ENVS[@]}"
+  "${PD_ENVS[@]}"
   "${OPP_MOUNTS[@]}"
   "${A2_MOUNTS[@]}"
   "${PGO_MOUNTS[@]}"
@@ -903,7 +966,7 @@ RUN_ARGS=(
   --tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41
   --tool-call-parser deepseek_v41 --enable-auto-tool-choice --trust-remote-code
   --quantization ascend --safetensors-load-strategy lazy
-  --compilation-config "$COMPILATION_JSON"
+  "${COMP_ARGS[@]}"
   --model-loader-extra-config "$MTLOAD_JSON"
   --additional-config "$ADDL_JSON"
   --speculative-config "$SPEC_JSON"
@@ -913,6 +976,7 @@ RUN_ARGS=(
   "${KV_ARGS[@]}"
   "${KV_DTYPE_ARGS[@]}"
   "${EXTRA_KV_ARGS[@]}"
+  "${PD_ARGS[@]}"
   "$@"     # 透传额外 vllm serve 参数，例如 KV offload：
            #   bash start-server.sh \
            #     --kv-transfer-config '{"kv_connector":"AscendStoreConnector",...}'
