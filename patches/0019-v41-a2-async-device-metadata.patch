@@ -1,7 +1,27 @@
 diff --git a/vllm_ascend/worker/device_metadata.py b/vllm_ascend/worker/device_metadata.py
 --- a/vllm_ascend/worker/device_metadata.py
 +++ b/vllm_ascend/worker/device_metadata.py
-@@ -204,8 +204,8 @@
+@@ -126,8 +126,9 @@
+         self._submission_in_flight = True
+         self._batch_descriptor = batch_descriptor
+         self._waited_stages.clear()
++        capturing = torch.npu.is_current_stream_capturing()
+         self._inputs_ready.record(torch.npu.current_stream())
+         with torch.npu.stream(self.stream), _device_metadata_submission_scope():
+             self.stream.wait_event(self._inputs_ready)
+-            if self._has_reuse_fence and not self.capture_producers:
++            if self._has_reuse_fence and not self.capture_producers and not capturing:
+                 self.stream.wait_event(self._buffer_reusable)
+@@ -163,7 +164,7 @@
+     def release(self) -> None:
+         if not self._submission_in_flight:
+             raise RuntimeError("No device metadata submission is in flight")
+-        if not self.capture_producers:
++        if not self.capture_producers and not torch.npu.is_current_stream_capturing():
+             self._buffer_reusable.record(torch.npu.current_stream())
+             self._has_reuse_fence = True
+         # Captured producers are joined before release. The next input-ready
+@@ -204,8 +205,8 @@
      Every producer is joined before the next async step may reuse its inputs.
      """
  
@@ -12,7 +32,7 @@ diff --git a/vllm_ascend/worker/device_metadata.py b/vllm_ascend/worker/device_m
          self._tasks: tuple[DeviceMetadataTask, ...] = ()
          self._failed = False
  
-@@ -223,6 +223,8 @@
+@@ -223,6 +224,8 @@
  
          if self._failed:
              raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
@@ -21,7 +41,7 @@ diff --git a/vllm_ascend/worker/device_metadata.py b/vllm_ascend/worker/device_m
          if self.executor.submission_in_flight or self._tasks:
              raise RuntimeError("Target metadata was not retired before rebuilding inputs")
          providers = {
-@@ -234,7 +236,9 @@
+@@ -234,7 +237,9 @@
          }
          with ExitStack() as stack:
              for provider in providers.values():
@@ -32,10 +52,18 @@ diff --git a/vllm_ascend/worker/device_metadata.py b/vllm_ascend/worker/device_m
              try:
                  yield
              except BaseException:
-@@ -261,16 +265,40 @@
+@@ -261,16 +266,48 @@
              self._tasks = ()
              raise
  
++    def defer_for_capture(self) -> None:
++        """Retire an eager submission while keeping its tasks for graph-captured warmup."""
++        if not self.executor.submission_in_flight or self.executor.uses_external_events:
++            return
++        tasks = self._tasks
++        self.finish()
++        self._tasks = tasks
++
 +    def begin_external_graph(self, batch_descriptor: BatchDescriptor | None) -> None:
 +        """Submit external-event metadata producers before FULL capture/replay."""
 +        if self.executor.capture_producers or self.executor.submission_in_flight:
@@ -134,10 +162,18 @@ diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/acl
              prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
              has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
              if prepare_engram is not None and has_pending_engram:
-@@ -169,6 +171,12 @@
+@@ -169,6 +171,20 @@
          graph.update(self.update_stream, resolved_tasks)
          return ret
  
++    def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
++        config = get_ascend_config().ascend_compilation_config
++        if config.enable_static_kernel and not config.enable_npugraph_ex:
++            metadata = getattr(self.model_runner.model_state, "device_metadata", None)
++            if metadata is not None:
++                metadata.defer_for_capture()
++        super()._warmup_for_capture(forward_fn)
++
 +    def _capture_stream(self, desc: BatchExecutionDescriptor):
 +        metadata = getattr(self.model_runner.model_state, "device_metadata", None)
 +        if metadata is not None and not metadata.executor.capture_producers and desc.cg_mode == CUDAGraphMode.FULL:
@@ -147,14 +183,12 @@ diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/acl
      def capture(
          self,
          model: nn.Module,
-@@ -238,15 +246,24 @@
+@@ -238,15 +254,19 @@
              _EXTRA_CTX.is_draft_model_prefill = True
  
          try:
 -            if self.device_metadata is not None:
-+            if self.device_metadata is not None and (
-+                self.device_metadata.executor.capture_producers or not _EXTRA_CTX.capturing
-+            ):
++            if self.device_metadata is not None and not self.device_metadata.executor.uses_external_events:
                  self.device_metadata.begin_forward()
              return self.original_model(*args, **kwargs)
          finally:
@@ -165,10 +199,7 @@ diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/acl
 -                or not BreakableCUDAGraphCapture.is_active()
 +            if (
 +                self.device_metadata is not None
-+                and (
-+                    self.device_metadata.executor.capture_producers
-+                    or not _EXTRA_CTX.capturing
-+                )
++                and not self.device_metadata.executor.uses_external_events
 +                and (
 +                    forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
 +                    or not BreakableCUDAGraphCapture.is_active()
