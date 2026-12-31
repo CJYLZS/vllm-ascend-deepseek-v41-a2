@@ -1,0 +1,295 @@
+diff --git a/vllm_ascend/distributed/device_communicators/hop8_a3.py b/vllm_ascend/distributed/device_communicators/hop8_a3.py
+new file mode 100644
+index 000000000..7e3d4c210
+--- /dev/null
++++ b/vllm_ascend/distributed/device_communicators/hop8_a3.py
+@@ -0,0 +1,158 @@
++import ctypes as c
++import os
++import torch
++import torch.distributed as dist
++from vllm.logger import logger
++
++
++def _log_marker(tag: str, rank: int) -> None:
++    p = os.environ.get("DSV41_OPT_MARKERS_LOG", "")
++    if not p:
++        return
++    try:
++        with open(p, "a", encoding="utf-8") as f:
++            f.write(f"{tag} rank={rank} pid={os.getpid()}\n")
++    except Exception:
++        pass
++
++
++class Hop8A3AllReduce:
++    """Custom 8-way direct-write IPC P2P BF16 AllReduce for Ascend 910C (A3).
++
++    Supports M in [1, max_m] (default 24, up to 96), H = 5120, BF16 contiguous
++    2D [M, 5120] or 3D [1, M, 5120] tensors, out-of-place, in-place, and fused
++    (routed + shared) in-place all-reduce.
++    """
++
++    def __init__(self, rank: int, world_size: int, cpu_group: dist.ProcessGroup, group_name: str = ""):
++        self.rank = int(rank)
++        self.world_size = int(world_size)
++        self.max_m = min(96, int(os.environ.get("DSV41_OPT_HOP8_MAX_M", "24")))
++        self.supported = False
++        self.table: torch.Tensor | None = None
++        self.state: torch.Tensor | None = None
++        self._applied_out_logged = False
++        self._applied_in_logged = False
++        self._applied_add_logged = False
++        self._imports = []
++        self._exports = []
++        self._incoming = []
++
++        if self.world_size != 8:
++            return
++
++        so_path = os.environ.get(
++            "DSV41_OPT_HOP8_SO",
++            "/workspace/a2_decode_kernels/hop8_a3/hop8_a3.so",
++        )
++        if not os.path.isfile(so_path):
++            logger.warning("Hop8A3AllReduce: %s not found; disabled.", so_path)
++            return
++
++        torch.ops.load_library(so_path)
++        self._setup_ipc(cpu_group)
++        self.state = torch.zeros(65536, dtype=torch.uint8, device="npu")
++        self.supported = True
++        _log_marker(f"hop8_a3_installed:max_m={self.max_m}:{group_name}", self.rank)
++        logger.info_once(
++            "Hop8A3AllReduce enabled (group=%s, max_m=%d, so=%s).",
++            group_name,
++            self.max_m,
++            so_path,
++        )
++
++    def _setup_ipc(self, cpu_group: dist.ProcessGroup) -> None:
++        rt = c.CDLL("libascendcl.so")
++        W = 8
++        r = self.rank
++        size = c.c_size_t(4 * 1024 * 1024)
++
++        def acl(op, *args):
++            rc = getattr(rt, op)(*args)
++            if rc:
++                raise RuntimeError(f"Hop8A3AllReduce {op} failed with rc={rc}")
++
++        def gather_cpu(t: torch.Tensor):
++            items = [torch.empty_like(t) for _ in range(W)]
++            dist.all_gather(items, t, group=cpu_group)
++            return items
++
++        pid = c.c_int32()
++        acl("aclrtDeviceGetBareTgid", c.byref(pid))
++        pids = [int(x[0]) for x in gather_cpu(torch.tensor([pid.value], dtype=torch.int32))]
++        if len(set(pids)) != W or min(pids) <= 0:
++            raise RuntimeError(f"Hop8A3AllReduce invalid bare tgids: {pids}")
++
++        handles = []
++        for i in range(W):
++            buf = c.c_void_p()
++            acl("aclrtMalloc", c.byref(buf), size, c.c_int(3))
++            self._incoming.append(buf)
++            acl("aclrtMemset", buf, size, c.c_int(0), size)
++            key = c.create_string_buffer(128)
++            if r != i:
++                topo = c.c_uint64()
++                acl("aclrtGetDevicesTopo", c.c_int(r), c.c_int(i), c.byref(topo))
++                acl("aclrtIpcMemGetExportKey", buf, size, key, c.c_size_t(128), c.c_uint64(0))
++                link = 0 if (topo.value & 32) else 1
++                rc = rt.aclrtIpcMemSetAttr(key, c.c_int(0), c.c_uint64(link))
++                if rc not in (0, 207000):
++                    raise RuntimeError(f"Hop8A3AllReduce aclrtIpcMemSetAttr failed rc={rc}")
++                peer = c.c_int32(pids[i])
++                acl("aclrtIpcMemSetImportPid", key, c.byref(peer), c.c_size_t(1))
++                self._exports.append(key)
++            handles.append(list(key.raw))
++
++        tokens = gather_cpu(torch.tensor(handles, dtype=torch.uint8))
++        outgoing = []
++        for i in range(W):
++            if i == r:
++                outgoing.append(self._incoming[i])
++                continue
++            peer_key = c.create_string_buffer(bytes(tokens[i][r].tolist()))
++            buf = c.c_void_p()
++            acl("aclrtIpcMemImportByKey", c.byref(buf), peer_key, c.c_uint64(1))
++            self._imports.append(peer_key)
++            outgoing.append(buf)
++
++        dist.barrier(group=cpu_group)
++        ptrs = [int(p.value) for p in (outgoing + self._incoming)]
++        self.table = torch.tensor(ptrs, dtype=torch.int64, device="npu")
++
++    def _as_2d(self, t: torch.Tensor) -> torch.Tensor | None:
++        if not self.supported or t.dtype != torch.bfloat16 or not t.is_contiguous():
++            return None
++        if t.dim() == 2 and t.size(1) == 5120 and 1 <= t.size(0) <= self.max_m:
++            return t
++        if t.dim() == 3 and t.size(0) == 1 and t.size(2) == 5120 and 1 <= t.size(1) <= self.max_m:
++            return t.view(t.size(1), 5120)
++        return None
++
++    def maybe_all_reduce(self, input_: torch.Tensor) -> torch.Tensor | None:
++        x2d = self._as_2d(input_)
++        if x2d is None:
++            return None
++        if not self._applied_out_logged:
++            self._applied_out_logged = True
++            _log_marker(f"hop8_a3_applied_out:M={x2d.size(0)}", self.rank)
++        out = torch.ops.lxhop_a3.reduce_out(x2d, self.table, self.state, self.rank)
++        return out.view_as(input_) if input_.dim() == 3 else out
++
++    def maybe_all_reduce_inplace(self, tensor: torch.Tensor) -> bool:
++        x2d = self._as_2d(tensor)
++        if x2d is None:
++            return False
++        if not self._applied_in_logged:
++            self._applied_in_logged = True
++            _log_marker(f"hop8_a3_applied_in:M={x2d.size(0)}", self.rank)
++        torch.ops.lxhop_a3.reduce_inplace(x2d, self.table, self.state, self.rank)
++        return True
++
++    def maybe_add_all_reduce_inplace(self, tensor: torch.Tensor, shared: torch.Tensor) -> bool:
++        x2d = self._as_2d(tensor)
++        s2d = self._as_2d(shared)
++        if x2d is None or s2d is None or x2d.shape != s2d.shape:
++            return False
++        if not self._applied_add_logged:
++            self._applied_add_logged = True
++            _log_marker(f"hop8_a3_applied_add:M={x2d.size(0)}", self.rank)
++        torch.ops.lxhop_a3.add_reduce_inplace(x2d, s2d, self.table, self.state, self.rank)
++        return True
+diff --git a/vllm_ascend/distributed/device_communicators/npu_communicator.py b/vllm_ascend/distributed/device_communicators/npu_communicator.py
+index cb7aa6b77..954ff192e 100644
+--- a/vllm_ascend/distributed/device_communicators/npu_communicator.py
++++ b/vllm_ascend/distributed/device_communicators/npu_communicator.py
+@@ -204,6 +204,15 @@ class NPUCommunicator(DeviceCommunicatorBase):
+                         self.unique_name,
+                         self.quantized_ar.min_numel,
+                     )
++        import os as _os_hop8
++        self.hop8_ar = None
++        if (
++            _os_hop8.environ.get("DSV41_OPT_HOP8_AR", "0").strip() == "1"
++            and self.world_size == 8
++            and self.unique_name.startswith("tp")
++        ):
++            from vllm_ascend.distributed.device_communicators.hop8_a3 import Hop8A3AllReduce
++            self.hop8_ar = Hop8A3AllReduce(self.rank_in_group, self.world_size, self.cpu_group, self.unique_name)
+ 
+     def retire_device_collectives(self) -> DeviceCommunicatorBase:
+         # vLLM #68132 retires DP, EP and optionally EPLB after redistribution.
+@@ -222,6 +231,10 @@ class NPUCommunicator(DeviceCommunicatorBase):
+     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+         if self.world_size == 1:
+             return input_
++        if self.hop8_ar is not None:
++            _hop_out = self.hop8_ar.maybe_all_reduce(input_)
++            if _hop_out is not None:
++                return _hop_out
+         if self.quantized_ar is not None and self.world_size > 1:
+             return self.quantized_ar.all_reduce(input_)
+         # vLLM registers all_reduce as an out-of-place custom op.
+diff --git a/vllm_ascend/ops/fused_moe/fused_moe.py b/vllm_ascend/ops/fused_moe/fused_moe.py
+index 8e83c2f10..9c42e8a1b 100644
+--- a/vllm_ascend/ops/fused_moe/fused_moe.py
++++ b/vllm_ascend/ops/fused_moe/fused_moe.py
+@@ -401,11 +401,30 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+         ):
+             defer_add_input = None
+ 
+-        result = self._maybe_fused_muls_add(shared_output, fused_output, defer_add_input=defer_add_input)
+-        if isinstance(result, tuple):
+-            return result
++        import os as _hop8_add_os
++        if (
++            _hop8_add_os.environ.get("DSV41_OPT_HOP8_FUSE_ADD", "0") == "1"
++            and self._needs_final_output_reduction()
++            and shared_output is not None
++            and not self._megamoe_shared_expert_fused
++            and not self._explicit_muls_add
++            and self.routed_scaling_factor == 1
++            and self.routed_output_transform is None
++            and defer_add_input is None
++        ):
++            torch.ops.vllm.maybe_add_and_all_reduce_tensor_model_parallel(
++                fused_output, shared_output, self.layer_name
++            )
++            if og_hidden_dim_post_xform is not None and og_hidden_dim_post_xform > 0:
++                result = fused_output[..., :og_hidden_dim_post_xform]
++            else:
++                result = fused_output
++        else:
++            result = self._maybe_fused_muls_add(shared_output, fused_output, defer_add_input=defer_add_input)
++            if isinstance(result, tuple):
++                return result
+ 
+-        result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
++            result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
+ 
+         return self._maybe_add_zero_expert_output(result)
+ 
+diff --git a/vllm_ascend/ops/register_custom_ops.py b/vllm_ascend/ops/register_custom_ops.py
+index aef878d32..ade2242d5 100644
+--- a/vllm_ascend/ops/register_custom_ops.py
++++ b/vllm_ascend/ops/register_custom_ops.py
+@@ -176,6 +176,9 @@ def _tensor_model_parallel_all_reduce_inplace(tensor: torch.Tensor) -> None:
+     if tp_group.world_size == 1:
+         return
+     comm = tp_group.device_communicator
++    hop8_ar = getattr(comm, "hop8_ar", None) if comm is not None else None
++    if hop8_ar is not None and hop8_ar.maybe_all_reduce_inplace(tensor):
++        return
+     if comm is None or getattr(comm, "quantized_ar", None) is not None:
+         reduced = tensor_model_parallel_all_reduce(tensor)
+         if reduced is not tensor:
+@@ -202,6 +205,29 @@ def _maybe_all_reduce_tensor_model_parallel_impl(
+     _tensor_model_parallel_all_reduce_inplace(states)
+ 
+ 
++def _maybe_add_and_all_reduce_tensor_model_parallel_impl(
++    states: torch.Tensor,
++    shared_output: torch.Tensor,
++    layer_name: str,
++) -> None:
++    """Fused (states += shared_output) + TP all-reduce in place when hop8_a3 is eligible."""
++    if _routed_output_is_reduced(layer_name):
++        states.add_(shared_output)
++        return
++    runner = get_forward_context().no_compile_layers[layer_name]
++    if getattr(runner, "_shared_gate_add_returns_reduced_output", False):
++        states.add_(shared_output)
++        return
++    tp_group = get_tp_group()
++    if tp_group.world_size > 1:
++        comm = tp_group.device_communicator
++        hop8_ar = getattr(comm, "hop8_ar", None) if comm is not None else None
++        if hop8_ar is not None and hop8_ar.maybe_add_all_reduce_inplace(states, shared_output):
++            return
++    states.add_(shared_output)
++    _tensor_model_parallel_all_reduce_inplace(states)
++
++
+ def _maybe_all_reduce_shared_expert_impl(
+     shared_output: torch.Tensor,
+     layer_name: str,
+@@ -307,6 +333,14 @@ direct_register_custom_op(
+     dispatch_key="PrivateUse1",
+ )
+ 
++direct_register_custom_op(
++    op_name="maybe_add_and_all_reduce_tensor_model_parallel",
++    op_func=_maybe_add_and_all_reduce_tensor_model_parallel_impl,
++    fake_impl=lambda states, shared_output, layer_name: None,
++    mutates_args=["states"],
++    dispatch_key="PrivateUse1",
++)
++
+ direct_register_custom_op(
+     op_name="maybe_all_reduce_shared_expert",
+     op_func=_maybe_all_reduce_shared_expert_impl,

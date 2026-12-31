@@ -121,14 +121,14 @@ case "$ACTION" in
   prepare)
     IMAGE="$IMAGE" SRC_DIR="$SRC_DIR" bash "$HERE/scripts/prepare-a3-tree.sh" "$@"
     if [ "$BUILD_KERNELS" = "1" ]; then
-      echo "[a3-pd] Building all 6 A3 Decode AscendC kernels (mhc_a3, moe_w4a8_a3, ep20, qb8, w8a8_nz, rope_scatter) -> $A3_KERNELS_DIR"
+      echo "[a3-pd] Building all 8 A3 Decode AscendC kernels (mhc_a3, moe_w4a8_a3, ep20, ep8_a3, hop8_a3, qb8, w8a8_nz, rope_scatter) -> $A3_KERNELS_DIR"
       mkdir -p "$A3_KERNELS_DIR"
       BUILD_CMD=(
         docker run --rm --net=host
         -v "$SRC_DIR/vllm-ascend:/vllm-workspace/vllm-ascend:ro"
         -v "$HERE/kernels/a2_decode:/workspace/kernels_src:ro"
         -v "$A3_KERNELS_DIR:/workspace/kernels_out:rw"
-        -e "A2_ONLY=mhc_a3,moe_w4a8_a3,ep20,qb8,w8a8_nz,rope_scatter"
+        -e "A2_ONLY=mhc_a3,moe_w4a8_a3,ep20,ep8_a3,hop8_a3,qb8,w8a8_nz,rope_scatter"
         "$IMAGE"
         bash /workspace/kernels_src/build.sh /workspace/kernels_out
       )
@@ -186,6 +186,8 @@ export DSV41_OPT_W8A8_NZ=0
 export DSV41_OPT_MOE_W4A8_A3=0
 export DSV41_OPT_ROPE_SCATTER_A2=0
 export DSV41_OPT_MOE_INIT_REUSE_DQ=0
+export DSV41_OPT_HOP8_AR=0
+export DSV41_OPT_HOP8_FUSE_ADD=0
 
 if [ "${P_KV_OFFLOAD:-0}" = "1" ]; then
   export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-/data/config/mmc-local.conf}"
@@ -330,6 +332,8 @@ export DSV41_OPT_EP8_MOE=0
 export DSV41_OPT_EP8_FORCE_ALLGATHER=0
 export DSV41_OPT_ROPE_SCATTER_A2=0
 export DSV41_OPT_MOE_INIT_REUSE_DQ=0
+export DSV41_OPT_HOP8_AR=0
+export DSV41_OPT_HOP8_FUSE_ADD=0
 
 export DSV41_OPT_MHC="${DSV41_OPT_MHC:-1}"
 export DSV41_OPT_REPLAY_SMLA_DEDUP="${DSV41_OPT_REPLAY_SMLA_DEDUP:-1}"
@@ -461,13 +465,17 @@ mkdir -p "$CACHE_DIR/static_kernel_work_ep8_0" "$CACHE_DIR/static_kernel_work_ep
 export ASCEND_CUSTOM_OPP_PATH="$OPP_PATH"
 export MC_TRANSFER_TIMEOUT="$MC_TRANSFER_TIMEOUT"
 
-# A3 Decode (TP8+EP8, DP=1) full-stack 20-AIC/40-AIV AscendC kernels:
-# AllGather + ep20_mid (E=48, T<=48) + rope_scatter_a2 + mhc_a3 V8 (fuse_dq + fuse_gate) + qb8 + w8a8_nz
+# A3 Decode (TP8+EP8, DP=1) full-stack AscendC kernels:
+# AllGather + ep8_a3 hybrid_full20 (E=48, T<=48) + hop8_a3 IPC AllReduce/FuseAdd (M<=24) + rope_scatter_a2 + mhc_a3 V8 + qb8 + w8a8_nz
 export DSV41_OPT_ASYNC_DEV_META=0
 export DSV41_OPT_EP8_MOE="${DSV41_OPT_EP8_MOE:-1}"
 export DSV41_OPT_EP8_MAX_T="${DSV41_OPT_EP8_MAX_T:-48}"
-export DSV41_OPT_EP8_SO="$A3_KERNELS_DIR/ep8_a2/ep20_op.so"
+export DSV41_OPT_EP8_SO="$A3_KERNELS_DIR/ep8_a3/ep8_a3_op.so"
 export DSV41_OPT_EP8_FORCE_ALLGATHER="${DSV41_OPT_EP8_FORCE_ALLGATHER:-1}"
+export DSV41_OPT_HOP8_AR="${DSV41_OPT_HOP8_AR:-1}"
+export DSV41_OPT_HOP8_MAX_M="${DSV41_OPT_HOP8_MAX_M:-24}"
+export DSV41_OPT_HOP8_FUSE_ADD="${DSV41_OPT_HOP8_FUSE_ADD:-1}"
+export DSV41_OPT_HOP8_SO="$A3_KERNELS_DIR/hop8_a3/hop8_a3.so"
 export DSV41_OPT_ROPE_SCATTER_A2="${DSV41_OPT_ROPE_SCATTER_A2:-1}"
 export DSV41_OPT_ROPE_MAX_M="${DSV41_OPT_ROPE_MAX_M:-192}"
 export DSV41_OPT_ROPE_SCATTER_A2_SO="$A3_KERNELS_DIR/rope_scatter_a2/lx_rope_scatter.so"

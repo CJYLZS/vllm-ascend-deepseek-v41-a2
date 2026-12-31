@@ -26,7 +26,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-/workspace/a2_decode_kernels_out}"
 ARCH="${A2_ARCH:-dav-2201}"
 ONLY="${A2_ONLY:-all}"
-mkdir -p "$OUT/mhc_a2" "$OUT/mhc_a3" "$OUT/moe_w4a8_a3" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz" "$OUT/rope_scatter_a2"
+mkdir -p "$OUT/mhc_a2" "$OUT/mhc_a3" "$OUT/moe_w4a8_a3" "$OUT/ep8_a2" "$OUT/ep8_a3" "$OUT/hop8_a3" "$OUT/qkv_a2" "$OUT/w8a8_nz" "$OUT/rope_scatter_a2"
 
 WORK="$(mktemp -d /tmp/a2_decode_build.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -191,6 +191,42 @@ build_moe_w4a8_a3() {
   echo "[build] OK moe_w4a8_a3 -> $o/liblx_moe_w4a8_a3.so"
 }
 
+build_ep8_a3() {
+  local e2="$SRC/ep8_a2" e3="$SRC/ep8_a3" o="$OUT/ep8_a3" stage="$WORK/ep8_a3_src"
+  mkdir -p "$stage/moe" "$stage/probes/w4a8"
+  cp "$e2/moe/a3_kernels.asc" "$e2/moe/a3_stream.asc" "$e2/moe/a3_vector.asc" "$e2/moe/a3_nibbles.h" "$stage/moe/"
+  cp "$e2/probes/w4a8/ep8gen.py" "$e2/probes/w4a8/ep8end.asc" "$e2/probes/w4a8/ep8_binding.cpp" "$stage/probes/w4a8/"
+  cp "$e3/emit_a3.py" "$stage/"
+  (cd "$stage" && python3 -B emit_a3.py)
+  echo "[build] bisheng ep8_a3 kernels (dav-2201, hybrid_full20: T=6 24x192/20x256 cross-expert prefetch + T>=12 20-block grid)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared \
+    -I"$stage/moe" -I"$ASC_INC" -I"$ASCEND_HOME_PATH/include" \
+    "$stage/build/ep8_dispatch.asc" \
+    "$stage/build/ep8_stream.asc" \
+    "$stage/build/ep8_activate.asc" \
+    "$stage/probes/w4a8/ep8end.asc" \
+    -o "$o/libep8_a3.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  echo "[build] g++ ep8_binding.cpp -> ep8_a3_op.so"
+  g++ -fPIC -O2 -std=c++20 -c "$stage/probes/w4a8/ep8_binding.cpp" -o "$WORK/ep8_a3_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/ep8_a3_op.so" "$WORK/ep8_a3_binding.o" -L"$o" -lep8_a3 \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK ep8_a3 -> $o/ep8_a3_op.so"
+}
+
+build_hop8_a3() {
+  local h="$SRC/hop8_a3" o="$OUT/hop8_a3"
+  echo "[build] bisheng hop8_a3 kernel (dav-2201, 8-way direct-write IPC P2P BF16 AllReduce + fused Add)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared \
+    -I"$ASC_INC" -I"$ASCEND_HOME_PATH/include" \
+    "$h/hop8_a3.asc" \
+    -o "$o/libhop8_a3_kernel.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  echo "[build] g++ hop8_a3 binding -> hop8_a3.so"
+  g++ -fPIC -O2 -std=c++20 -c "$h/binding.cpp" -o "$WORK/hop8_a3_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/hop8_a3.so" "$WORK/hop8_a3_binding.o" -L"$o" -lhop8_a3_kernel \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK hop8_a3 -> $o/hop8_a3.so"
+}
+
 IFS=',' read -r -a _TARGETS <<< "$ONLY"
 for _t in "${_TARGETS[@]}"; do
   case "$_t" in
@@ -199,10 +235,12 @@ for _t in "${_TARGETS[@]}"; do
     mhc_a3)       build_mhc_a3 ;;
     moe_w4a8_a3)  build_moe_w4a8_a3 ;;
     ep20)         build_ep20 ;;
+    ep8_a3)       build_ep8_a3 ;;
+    hop8_a3)      build_hop8_a3 ;;
     qb8)          build_qb8 ;;
     w8a8_nz)      build_w8a8_nz ;;
     rope_scatter) build_rope_scatter ;;
-    *) echo "FATAL: A2_ONLY=$ONLY (未知目标 $_t；应为 all|mhc|mhc_a3|moe_w4a8_a3|ep20|qb8|w8a8_nz|rope_scatter 或逗号组合)" >&2; exit 2 ;;
+    *) echo "FATAL: A2_ONLY=$ONLY (未知目标 $_t；应为 all|mhc|mhc_a3|moe_w4a8_a3|ep20|ep8_a3|hop8_a3|qb8|w8a8_nz|rope_scatter 或逗号组合)" >&2; exit 2 ;;
   esac
 done
 

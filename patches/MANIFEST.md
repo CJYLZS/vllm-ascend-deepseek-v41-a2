@@ -11,7 +11,7 @@
 补丁清单按硬件分层维护，共用 `patches/` 目录：
 
 - `series.conf`：Ascend A2（910B3）默认完整清单。
-- `series.a3.conf`：Ascend A3（910C / `9362`）多拓扑验证清单（含 `0018`/`0023`–`0027` 与 `vllm-fast-greedy-argmax.patch`；配套建树脚本 `scripts/prepare-a3-tree.sh`、一键多拓扑起服 `start-pd-a3.sh` + `pd/cluster.a3.env.example`，以及分场景实测 `docs/a3-pd-1p1d-ep16.md` / `docs/a3-pd-1p2d-ep8.md`）。
+- `series.a3.conf`：Ascend A3（910C / `9362`）多拓扑验证清单（含 `0018`/`0023`–`0028` 与 `vllm-fast-greedy-argmax.patch`；配套建树脚本 `scripts/prepare-a3-tree.sh`、一键多拓扑起服 `start-pd-a3.sh` + `pd/cluster.a3.env.example`，以及分场景实测 `docs/a3-pd-1p1d-ep16.md` / `docs/a3-pd-1p2d-ep8.md`）。
 
 | Patch | 分类 | 关联 PR/Issue | 同步状态 | 备注 |
 | --- | --- | --- | --- | --- |
@@ -39,7 +39,8 @@
 | `patches/0024-v41-a3-async-device-metadata.patch` | `L2 upstreamable` | — | `local-v0.35` | **仅入 `series.a3.conf`**：A3 `FULL_DECODE_ONLY` 图外异步 `TargetDeviceMetadata(capture_producers=False)` + `torch.npu.ExternalEvent`（适配 `v0.35` `device_metadata.py`/`aclgraph_utils.py`/`model_runner.py`，受 `VLLM_ASCEND_V41_A3_ASYNC_METADATA=1` 门控，默认 0） |
 | `patches/0025-v41-a3-ascendc-decode-kernels.patch` | `L3 local-only` | — | `local-v0.35` | **仅入 `series.a3.conf`**：面向 A3 `9362`（`20-AIC / 40-AIV, dav-2201`）的 Dynamo `fullgraph=True` 叶子 `direct_register_custom_op` 封装版 AscendC Decode 内核钩子（`mhc_a3` V8 BF16-Gate `forward_gate`、`qb8`、`lx_w8a8_nz:shared_down/indexer_wq_b`），含 `fused_moe.py` `_has_precomputed_router_logits()` 兼容 `v0.35` `is_internal_router=True` 消除 43 次 `MatMulV3` 路由计算（受 `DSV41_OPT_*` 门控，默认 0） |
 | `patches/0026-v41-a3-round4-smla-dedup-and-moe-w4a8.patch` | `L3 local-only` | — | `local-v0.35` | **仅入 `series.a3.conf`**：A3 Round-4 增量优化：(1) `dsa_v41.py` 跨组 SMLA Replay 元数据去重（`DSV41_OPT_REPLAY_SMLA_DEDUP=1`）；(2) `w4a8.py` 接入 `moe_w4a8_a3` 20-AIC/40-AIV W4A8 MoE 流式 INT4 NZ 内核（`DSV41_OPT_MOE_W4A8_A3=1`，默认 `MAX_M=384`、`up=256:2`、`down=256:4`，高并发自动回退原生 CANN V2，且 `_moe_w4a8_a3_eligible` 使用 `getattr` 兼容 `ep20` 自检；源码 `kernels/a2_decode/moe_w4a8_a3/`） |
-| `patches/0027-v41-a3-ep8-allgather-gate.patch` | `L3 local-only` | — | `local-v0.35` | **仅入 `series.a3.conf`**：在 `ascend_forward_context.py` 增加 `DSV41_OPT_EP8_FORCE_ALLGATHER=1` 门控（仅在 `DP=1 && EP=8` 时将 A3 MoE 通信路径由默认 `MC2` 切为 `AllGatherCommImpl`），使 `2×独立 TP8+EP8`（双机 1P2D）与单机 1P1D 可激活 20-AIC 融合 `ep20_mid` 核（`DSV41_OPT_EP8_MOE=1`）；`DP2×TP8+EP16` 与 Prefill 下默认 0 完全静默 |
+| `patches/0027-v41-a3-ep8-allgather-gate.patch` | `L3 local-only` | — | `local-v0.35` | **仅入 `series.a3.conf`**：在 `ascend_forward_context.py` 增加 `DSV41_OPT_EP8_FORCE_ALLGATHER=1` 门控（仅在 `DP=1 && EP=8` 时将 A3 MoE 通信路径由默认 `MC2` 切为 `AllGatherCommImpl`），使 `2×独立 TP8+EP8`（双机 1P2D）与单机 1P1D 可激活融合 `ep8_a3` / `ep20_mid` 核（`DSV41_OPT_EP8_MOE=1`）；`DP2×TP8+EP16` 与 Prefill 下默认 0 完全静默 |
+| `patches/0028-v41-a3-hop8-ipc-allreduce-and-fuse-add.patch` | `L3 local-only` | — | `local-v0.35` | **仅入 `series.a3.conf`**：新增 8 路直写 IPC P2P BF16 AllReduce（`hop8_a3`，`DSV41_OPT_HOP8_AR=1`, `DSV41_OPT_HOP8_MAX_M=24`）及 MoE 尾部 `routed + shared` 融合归约（`DSV41_OPT_HOP8_FUSE_ADD=1`，消除 43 次 `ForeachAdd`），配套 `kernels/a2_decode/hop8_a3/` 与 `kernels/a2_decode/ep8_a3/`（`hybrid_full20`：`T=6` 跨专家 NZ 预取 `24×192/20×256`，`T>=12` 20 核留 4 Cube 供并行共享专家）；默认 0 完全静默 |
 | `patches/1001-mm-encoder-data-parallel.patch` | `L3 local-only` | — | `rebased-v0.35` | 多模态 encoder 数据并行开关 |
 | `vllm-fast-greedy-argmax.patch` | `L2 upstreamable` | — | `local-v0.35` | 仅在 `VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX=1` 时跳过 `greedy_argmax` 对 129K 词表的 `isnan` 扫描，直接 `logits.argmax(dim=-1)` |
 | `vllm-ttft-cpu-opt.patch` | `L2 upstreamable` | `vllm#75774` (OPEN) | `slimmed-v0.35` | `detokenizer.py` hunk 随上游 `#67153` 退休；保留 `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
