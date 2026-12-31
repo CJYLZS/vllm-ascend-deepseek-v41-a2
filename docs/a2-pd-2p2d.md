@@ -7,8 +7,8 @@
 ## 1. 实测数据（与单机 `bench/bench.py` 完全同口径）
 
 - **测试口径**：[`bench/bench_pd.py`](../bench/bench_pd.py)（与 [`bench/bench.py`](../bench/bench.py) 完全相同的 `FILLER` prompt、`temperature=0`、`ignore_eos=True`、`reps=3` 取中位数；汇总 `D1 + D2` 的 Prometheus `/metrics` 指标计算 `每步 ITL` 与 `A_spec`，并按固定 **`A = 3 / 4 / 5`** 归一化单流与聚合吞吐）。
-- **核心配置**：`max_model_len=524288`（512K）、`INT8_LONG_KV=1`（`int8_swa_bf16`）、`PGO=1`、`DSV41_OPT_ASYNC_DEV_META=1`；
-  - **P1 / P2（Prefill）**：TP8/EP8、`--enforce-eager`、`STATIC_KERNEL=0`、`P_GPU_UTIL=0.88`、`P_NUM_GPU_BLOCKS_OVERRIDE=48000`（`~4.53M tokens` / 节点）；
+- **核心配置**：`max_model_len=524288`（512K，亦已验证 `1048576` / 1M）、`INT8_LONG_KV=1`（`int8_swa_bf16`）、`PGO=1`、`DSV41_OPT_ASYNC_DEV_META=1`；
+  - **P1 / P2（Prefill，当前默认）**：`PCP=4 × TP=2 + EP8`、`BAT=16384`、`--long-prefill-token-threshold 8192`、`--enforce-eager`、`STATIC_KERNEL=0`、`P_GPU_UTIL=0.88`、`P_NUM_GPU_BLOCKS_OVERRIDE=""`（auto，单卡保留 ~6.2 GiB KV cache；`PCP > 1` 时由 `start-pd.sh` 自动设 `VLLM_ASCEND_V41_TP_SHARD_QLI=0`）。*(下表 1.1 为原 `TP8 @ BAT=4096` 无 MemCache 512K 基线；1.2 同步收录 `PCP4×TP2 @ 16384+8192` 最新同口径实测)*
   - **D1 / D2（Decode）**：TP8/EP8、`FULL_AND_PIECEWISE` ACLGraph + `STATIC_KERNEL=1`、`D_GPU_UTIL=0.92`、`D_NUM_GPU_BLOCKS_OVERRIDE=60000`（`~5.67M tokens` / 节点，2D 合计 `~11.3M tokens` / `21.6× @ 512K`）。
 
 ### 1.1 Decode 稳态吞吐与时延（`512K` 上下文启动）
@@ -44,11 +44,30 @@
 
 ### 1.2 冷启动 Prefill 速度（无 Prefix Cache 命中，`cached=0`，`max_tokens=1`）
 
-| Prompt 长度 | 单流 `c=1` TTFT (s) | 单流 Prefill (tok/s) | 2P 多并发聚合 (tok/s) |
+**最新默认配置（`P: PCP=4 × TP=2 + EP8 @ BAT=16384 + --long-prefill-token-threshold 8192`，`1M` 上下文）对比旧 `TP8 @ BAT=4096` 基线**：
+
+| Prompt 长度 | 旧 `TP8 @ 4K` 单流 TTFT / tok/s | **新 `PCP4×TP2 @ 16K+8K` 单流 TTFT / tok/s** | 旧 `TP8 @ 4K` 2P 聚合 | **新 `PCP4×TP2` 2P 聚合** | 增幅（单流 / 聚合） |
+|---|---:|---:|---:|---:|---:|
+| ~7K（6,898 tok） | 0.664s / 10,386 | **0.572s / 12,068** | 24,390（`c=16`） | **26,112**（`c=16`） | **+16.2%** / **+7.1%** |
+| ~27K（27,294 tok） | 2.081s / 13,116 | **1.651s / 16,531** | 19,796（`c=8`） | **30,243**（`c=8`） | **+26.0%** / **+52.8%** |
+| ~109K（109,097 tok） | 8.327s / 13,102 | **6.433s / 16,959** | 27,673（`c=4`） | **35,019**（`c=4`） | **+29.4%** / **+26.5%** |
+
+**单 P 节点超长文冷 Prefill 与抗 HoL（队头阻塞）对比（`1M` 上下文，`256K–655K`）**：
+
+| 指标 | 旧 `TP8 @ BAT=4096` | **新 `PCP4×TP2 @ BAT=16384 + lpt=8192`** | 改善幅度 |
 |---|---:|---:|---:|
-| ~7K（6,898 tok） | **0.664** | 10,386 | **24,390**（`c=16`） |
-| ~27K（27,294 tok） | **2.081** | 13,116 | **19,796**（`c=8`） |
-| ~109K（109,097 tok） | **8.327** | 13,102 | **27,673**（`c=4`） |
+| `256K` 单流冷 Prefill（`c=1`） | 23.95s（10.9K tok/s） | **14.25s（18.4K tok/s）** | **1.68×** |
+| `256K` 双流聚合（`c=2`） | 11,186 tok/s | **18,617 tok/s** | **+66.4%** |
+| `512K` 单流冷 Prefill（`c=1`） | 53.90s（9.7K tok/s） | **29.64s（17.7K tok/s）** | **1.82×** |
+| `655K` 单流冷 Prefill（`c=1`） | 71.11–74.11s | **37.61–39.74s** | **~1.88×** |
+| `655K` 冷算并发下缓存命中受害者 TTFT | `p50=71.09s / max=73.11s` | **`p50=1.84s / max=4.44s`** | **-97.4%（38×）** |
+
+> **原理解析**：`PCP=4` 下单卡每步仅处理 `BAT / 4 = 4096` tokens，激活显存与 `TP8 @ 4K` 持平，但跨卡通信与 kernel launch 频次降至 1/4，算力饱和至 `~18.6K tok/s`；同时 `--long-prefill-token-threshold 8192` 在单流时自动不限流、多流时切分超长 prefill 预算，彻底消除长文冷算对缓存命中请求的队头阻塞。
+
+> **1M 上下文 + `PCP4×TP2` + 2.0 TiB 大页共享 MemCache（`P_KV_OFFLOAD=1, D_KV_OFFLOAD=1, KV_DRAM_GB=64`）全链路 Decode 同口径实测**（`8K / 128K / 256K → 1K`，`reps=3` 中位数）：
+> - `8K → 1K`：`C=1/4/8/16/32` 每步 ITL = **`20.80 / 22.66 / 26.37 / 35.21 / 45.53 ms`**，TTFT = `0.548–1.538s`；
+> - `128K → 1K`：`C=1/4/8/16/32` 每步 ITL = **`20.88 / 22.78 / 26.75 / 35.90 / 46.10 ms`**，TTFT = `1.455–3.530s`；
+> - `256K → 1K`：`C=1/4/8/16/32` 每步 ITL = **`20.95 / 23.06 / 27.41 / 36.18 / 46.00 ms`**，TTFT = `2.536–5.370s`。
 
 ### 1.3 跨机 RoCE KV 传输与压测后 HBM 余量
 
@@ -67,10 +86,10 @@
 
 | 节点 | 角色与容器名 | HTTP 端口 | Mooncake `kv_port` | 关键模式 |
 |---|---|---:|---:|---|
-| Node 1 (`P1_IP`) | Prefill `dsv41-p1` + Proxy `dsv41-pd-proxy` | `8101` / `8000` | `30001` | `--enforce-eager`, `STATIC_KERNEL=0` |
-| Node 2 (`P2_IP`) | Prefill `dsv41-p2` | `8102` | `30002` | `--enforce-eager`, `STATIC_KERNEL=0` |
-| Node 3 (`D1_IP`) | Decode `dsv41-d1` | `8201` | `30101` | `FULL_AND_PIECEWISE`, `STATIC_KERNEL=1` |
-| Node 4 (`D2_IP`) | Decode `dsv41-d2` | `8202` | `30102` | `FULL_AND_PIECEWISE`, `STATIC_KERNEL=1` |
+| Node 1 (`P1_IP`) | Prefill `dsv41-p1` + Proxy `dsv41-pd-proxy` | `8101` / `8000` | `30001` | `PCP4×TP2`, `BAT=16384`, `lpt=8192`, `--enforce-eager`, `STATIC_KERNEL=0` |
+| Node 2 (`P2_IP`) | Prefill `dsv41-p2` | `8102` | `30002` | `PCP4×TP2`, `BAT=16384`, `lpt=8192`, `--enforce-eager`, `STATIC_KERNEL=0` |
+| Node 3 (`D1_IP`) | Decode `dsv41-d1` | `8201` | `30101` | `TP8`, `FULL_AND_PIECEWISE`, `STATIC_KERNEL=1` |
+| Node 4 (`D2_IP`) | Decode `dsv41-d2` | `8202` | `30102` | `TP8`, `FULL_AND_PIECEWISE`, `STATIC_KERNEL=1` |
 
 **需放通端口**：`8000`（对外 API）、`8101/8102/8201/8202`（Proxy ↔ 后端）、`30000–30200`（Mooncake `kv_port` 及相邻 RPC 端口）、`20000–28000`（ADXL 动态传输段，`kv_port` 严禁落在此段）。
 
@@ -166,6 +185,7 @@ PD_SAVE_DECODE_CACHE="1"        # D_KV_OFFLOAD=1 时生效
   - `P1 + P2` 16 rank 零报错注册 **`256 GiB`** 共享 DRAM 池；
   - 跨机 PUT → GET 验证（`P1` 写入从未见过的 `16K` prompt → `P2` 直接拉取）：`P1` 冷算 `1.364s` → `P2` 跨机命中 **`16,000 / 16,048` tokens（100% 完整块）** 仅 **`0.412s`（`3.31×` 提速）**；Proxy 全链路续写 32 tokens **`0.861s`**。
   - **驱动要求**：`D_KV_OFFLOAD=1`（Decode 侧 `AscendStoreConnector` + `save_decode_cache=true`）在 A2/A3 上需要 **`HDK >= 26.1.0`**；低版本驱动仅开 `P_KV_OFFLOAD=1` 即可。
+  - **大页扩容（1 TiB 内存主机实测 `KV_DRAM_GB=64` → 4 节点 `2.0 TiB` 共享池）**：当单机 `KV_DRAM_GB × 8` 接近或超过容器 `--shm-size 512g`（需扣去 Engram 约 `206 GiB`）时，在各节点预分配 `520 GiB` 静态 2MB 大页（`sysctl -w vm.nr_hugepages=266240`）并挂载 `/dev/hugepages`（`kv_offload.sh` 默认 `KV_HUGEPAGES=auto` 自动挂载），HYBM 会从 hugetlbfs 分配全部 `512 GiB/节点`（32 ranks 合计 `2.0 TiB`）。**注意**：接入同一 `mmc-meta` 的所有节点必须使用一致的 `KV_DRAM_GB`（SMEM `CheckRankConfigConsistency` 强制校验），调整容量前需重启 `dsv41-pd-mmc-meta` 清空旧元数据。
 
 ---
 

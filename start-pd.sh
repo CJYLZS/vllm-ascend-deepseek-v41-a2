@@ -51,15 +51,28 @@ case "$ACTION" in
     export KV_START_META="$([ "$KV_META_HOST" = "$P1_IP" ] && echo 1 || echo 0)"
     export PD_KV_LOOKUP_RPC_PORT="${P1_LOOKUP_RPC_PORT:-0}"
     export STATIC_KERNEL="${STATIC_KERNEL:-0}"
+    export TP="${P_TP:-2}"
+    export BAT="${P_BAT:-16384}"
     export GPU_UTIL="${P_GPU_UTIL:-0.88}"
-    export NUM_GPU_BLOCKS_OVERRIDE="${P_NUM_GPU_BLOCKS_OVERRIDE:-48000}"
+    export NUM_GPU_BLOCKS_OVERRIDE="${P_NUM_GPU_BLOCKS_OVERRIDE:-}"
     export NAME="dsv41-p1"
     export PORT="$P1_PORT"
     export PD_KV_PORT="$P1_KV_PORT"
     export PD_ENGINE_ID="p1"
     export PD_LOCAL_IP="$P1_IP"
     export PD_NIC="$NIC_EFF"
-    exec bash "$HERE/start-server.sh" "$@"
+    P_PCP="${P_PCP:-4}"
+    P_LPT="${P_LONG_PREFILL_THRESHOLD:-8192}"
+    P_EXTRA_ARGS=()
+    if [[ "$P_PCP" =~ ^[0-9]+$ ]] && [ "$P_PCP" -gt 1 ]; then
+      P_EXTRA_ARGS+=(--prefill-context-parallel-size "$P_PCP")
+      # 0006-tp-shard-qli is decode-only (PCP=1); disable under PCP>1 to avoid QLIv2 AICore 507015 on cached multi-req batches
+      export VLLM_ASCEND_V41_TP_SHARD_QLI="${VLLM_ASCEND_V41_TP_SHARD_QLI:-0}"
+    fi
+    if [[ "$P_LPT" =~ ^[0-9]+$ ]] && [ "$P_LPT" -gt 0 ]; then
+      P_EXTRA_ARGS+=(--long-prefill-token-threshold "$P_LPT")
+    fi
+    exec bash "$HERE/start-server.sh" "${P_EXTRA_ARGS[@]}" "$@"
     ;;
   p2)
     export PD_ROLE=prefill
@@ -67,15 +80,28 @@ case "$ACTION" in
     export KV_START_META="$([ "$KV_META_HOST" = "$P2_IP" ] && echo 1 || echo 0)"
     export PD_KV_LOOKUP_RPC_PORT="${P2_LOOKUP_RPC_PORT:-0}"
     export STATIC_KERNEL="${STATIC_KERNEL:-0}"
+    export TP="${P_TP:-2}"
+    export BAT="${P_BAT:-16384}"
     export GPU_UTIL="${P_GPU_UTIL:-0.88}"
-    export NUM_GPU_BLOCKS_OVERRIDE="${P_NUM_GPU_BLOCKS_OVERRIDE:-48000}"
+    export NUM_GPU_BLOCKS_OVERRIDE="${P_NUM_GPU_BLOCKS_OVERRIDE:-}"
     export NAME="dsv41-p2"
     export PORT="$P2_PORT"
     export PD_KV_PORT="$P2_KV_PORT"
     export PD_ENGINE_ID="p2"
     export PD_LOCAL_IP="$P2_IP"
     export PD_NIC="$NIC_EFF"
-    exec bash "$HERE/start-server.sh" "$@"
+    P_PCP="${P_PCP:-4}"
+    P_LPT="${P_LONG_PREFILL_THRESHOLD:-8192}"
+    P_EXTRA_ARGS=()
+    if [[ "$P_PCP" =~ ^[0-9]+$ ]] && [ "$P_PCP" -gt 1 ]; then
+      P_EXTRA_ARGS+=(--prefill-context-parallel-size "$P_PCP")
+      # 0006-tp-shard-qli is decode-only (PCP=1); disable under PCP>1 to avoid QLIv2 AICore 507015 on cached multi-req batches
+      export VLLM_ASCEND_V41_TP_SHARD_QLI="${VLLM_ASCEND_V41_TP_SHARD_QLI:-0}"
+    fi
+    if [[ "$P_LPT" =~ ^[0-9]+$ ]] && [ "$P_LPT" -gt 0 ]; then
+      P_EXTRA_ARGS+=(--long-prefill-token-threshold "$P_LPT")
+    fi
+    exec bash "$HERE/start-server.sh" "${P_EXTRA_ARGS[@]}" "$@"
     ;;
   d1)
     export PD_ROLE=decode
