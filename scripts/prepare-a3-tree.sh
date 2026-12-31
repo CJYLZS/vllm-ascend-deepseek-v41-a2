@@ -8,7 +8,7 @@
 #
 # 用法：
 #   bash scripts/prepare-a3-tree.sh
-#   SRC_DIR=/data/v035-exp/tree-a3 bash scripts/prepare-a3-tree.sh
+#   SRC_DIR=/data/dsv41-a3/tree bash scripts/prepare-a3-tree.sh
 #   IMAGE=<镜像> VLLM_TTFT_CPU_OPT_PATCH=1 FORCE=1 bash scripts/prepare-a3-tree.sh
 # =============================================================================
 set -euo pipefail
@@ -80,6 +80,9 @@ series_fingerprint() {
       fi
     done
     (cd "$HERE" && md5sum "vllm.patch" 2>/dev/null)
+    if [ -f "$HERE/vllm-fast-greedy-argmax.patch" ]; then
+      (cd "$HERE" && md5sum "vllm-fast-greedy-argmax.patch")
+    fi
     if [ "$VLLM_TTFT_CPU_OPT_PATCH" = "1" ]; then
       (cd "$HERE" && md5sum "vllm-ttft-cpu-opt.patch" 2>/dev/null)
     fi
@@ -141,6 +144,10 @@ VLLM_PATCH_FILE="$HERE/vllm.patch"
 apply_patch "$SRC_DIR/vllm" "$VLLM_PATCH_FILE" "vllm.patch"
 
 vllm_count=1
+if [ -f "$HERE/vllm-fast-greedy-argmax.patch" ]; then
+  apply_patch "$SRC_DIR/vllm" "$HERE/vllm-fast-greedy-argmax.patch" "vllm-fast-greedy-argmax.patch"
+  vllm_count=$((vllm_count + 1))
+fi
 if [ "$VLLM_TTFT_CPU_OPT_PATCH" = "1" ]; then
   TTFT_PATCH_FILE="$HERE/vllm-ttft-cpu-opt.patch"
   [ -f "$TTFT_PATCH_FILE" ] || { echo "FATAL: 缺补丁 $TTFT_PATCH_FILE" >&2; exit 1; }

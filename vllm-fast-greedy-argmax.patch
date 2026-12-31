@@ -1,0 +1,20 @@
+diff --git a/vllm/v1/worker/gpu/sample/greedy_argmax.py b/vllm/v1/worker/gpu/sample/greedy_argmax.py
+index 4d60f09..2a51a7d 100644
+--- a/vllm/v1/worker/gpu/sample/greedy_argmax.py
++++ b/vllm/v1/worker/gpu/sample/greedy_argmax.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ import torch
+ 
+ from vllm.triton_utils import tl, triton
+@@ -46,6 +47,8 @@ def greedy_argmax(logits: torch.Tensor) -> torch.Tensor:
+         or logits.stride(1) != 1
+         or logits.shape[1] < 4096
+     ):
++        if os.environ.get("VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX", "0").strip().lower() in ("1", "true", "yes"):
++            return logits.argmax(dim=-1)
+         return logits.masked_fill(logits.isnan(), float("-inf")).argmax(dim=-1)
+     rows, vocab = logits.shape
+     out = torch.empty(rows, dtype=torch.int64, device=logits.device)

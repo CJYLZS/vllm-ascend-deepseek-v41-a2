@@ -1,0 +1,1528 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index 89d855c96..dc3af717d 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -155,6 +155,68 @@ else:
+ def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bool:
+     """Fused interleave-RoPE + BF16 SWA scatter. Returns True iff cache written."""
+     global _ROPE_SCATTER_WARMED
++    if _DSV41_OPT_ROPE_SCATTER_A2 and not _ROPE_SCATTER_A2_BROKEN:
++        _opt_flush()
++        _a2_op = _rope_scatter_a2_get_op()
++        _a2_state = _opt_state(owner) if owner is not None else None
++        if _a2_op is not None and not (_a2_state is not None and _a2_state.get("a2_rope_static") is False):
++            try:
++                _m = int(kv_normed.shape[0])
++                if 1 <= _m <= min(_V41_TRITON_ROPE_MAX_M, 192) and cos is not None and sin is not None:
++                    if not (_a2_state is not None and _a2_state.get("a2_rope_static") is True):
++                        if getattr(attn, "packed_cache_ops", None) is not None:
++                            _opt_note("rope_scatter_a2_fallback:packed_cache_ops")
++                            if _a2_state is not None:
++                                _a2_state["a2_rope_static"] = False
++                        elif (
++                            kv_normed.dtype != torch.bfloat16
++                            or kv_normed.dim() != 2
++                            or kv_normed.shape[1] != 512
++                            or kv_normed.stride(1) != 1
++                        ):
++                            _opt_note("rope_scatter_a2_fallback:kv")
++                            if _a2_state is not None:
++                                _a2_state["a2_rope_static"] = False
++                        else:
++                            _c = attn.dsa_attn.swa_cache_layer.kv_cache.squeeze(-2)
++                            if (
++                                _c.dtype != torch.bfloat16
++                                or _c.dim() != 3
++                                or _c.shape[2] != 512
++                                or _c.stride(1) != 512
++                                or _c.stride(2) != 1
++                            ):
++                                _opt_note("rope_scatter_a2_fallback:cache")
++                                if _a2_state is not None:
++                                    _a2_state["a2_rope_static"] = False
++                            elif _a2_state is not None:
++                                _a2_state["a2_rope_static"] = True
++                    if not (_a2_state is not None and _a2_state.get("a2_rope_static") is False):
++                        _coords = swa_metadata.slot_mapping
++                        if (
++                            _coords is not None
++                            and _coords.dim() == 2
++                            and _coords.shape[1] == 2
++                            and _coords.shape[0] >= _m
++                            and _coords.dtype == torch.int32
++                            and _coords.stride(0) == 2
++                            and _coords.stride(1) == 1
++                        ):
++                            _cos2 = cos.reshape(_m, 64)
++                            _sin2 = sin.reshape(_m, 64)
++                            if (
++                                _cos2.dtype == _sin2.dtype
++                                and _cos2.dtype in (torch.bfloat16, torch.float32)
++                                and _cos2.stride(1) == 1
++                                and _sin2.stride(1) == 1
++                            ):
++                                _cache = attn.dsa_attn.swa_cache_layer.kv_cache.squeeze(-2)
++                                _a2_op(kv_normed, _cos2, _sin2, _coords[:_m], _cache)
++                                _opt_note(f"rope_scatter_a2_applied:M={_m}")
++                                return True
++            except Exception as _a2_exc:  # noqa: BLE001
++                _opt_note(f"rope_scatter_a2_err:{type(_a2_exc).__name__}")
++                return False
+     if not _V41_TRITON_ROPE_SCATTER or not _TRITON_ROPE_OK:
+         return False
+     state = owner.__dict__.setdefault("_dsv41_rope_scatter_state", {}) if owner is not None else None
+@@ -229,6 +291,303 @@ def _rope_scatter_swa(attn, swa_metadata, kv_normed, cos, sin, owner=None) -> bo
+         return False
+ 
+ 
++# --- 0019 (R2 qb8, R3 multi-M): fused Q_B W8A8 quant-matmul + partial RoPE (AscendC
++# qb8, mode 6, 16 AIC/32 AIV; DSV41_OPT_QB8=1, DSV41_OPT_QB8_MODE=6,
++# DSV41_OPT_QB8_MAX_M=128). Applies for 1<=T<=DSV41_OPT_QB8_MAX_M (R3:
++# tiled path for T not in {5,6}); strict fallback to production otherwise.
++# Layered on 0016: the KV branch (k_pe RoPE + _rope_scatter_swa) is
++# untouched; qb8 marks the Q tensor and _apply_rotary skips exactly that
++# marked call (qb8_rotary_skipped). Packed TP8-local weights
++# (1280->4096, 8 local heads) are derived lazily on the first eager
++# forward (never during capture) and self-checked bitwise against the
++# production quant-matmul+rotary chain once per process; any failure
++# disables qb8 process-wide. Kernel .so searched at
++# /workspace/a2_decode_kernels/qkv_a2/qkv910.so (DSV41_OPT_QB8_SO
++# override, legacy /workspace/qkv_a2_build fallback). Every hook is
++# env-gated and falls back to production wq_b + rotary (fail-safe).
++_OPT_NOTES: set[str] = set()
++_OPT_PENDING: set[str] = set()
++
++
++def _opt_note(key: str) -> None:
++    """Record a one-time-per-process A2 marker (capture-safe)."""
++    if key in _OPT_NOTES:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            _OPT_PENDING.add(key)
++            return
++    except Exception:  # noqa: BLE001
++        pass
++    _OPT_NOTES.add(key)
++    try:
++        with open(os.environ.get("DSV41_OPT_MARKERS_LOG", "/tmp/dsv41_opt_markers.log"), "a", encoding="utf-8") as fh:
++            fh.write(f"{key}\n")
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def _opt_flush() -> None:
++    if not _OPT_PENDING:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return
++    except Exception:  # noqa: BLE001
++        pass
++    keys = list(_OPT_PENDING)
++    _OPT_PENDING.clear()
++    for key in keys:
++        _opt_note(key)
++
++
++def _opt_state(owner) -> dict:
++    """Per-impl cached R2 state (one impl instance per layer)."""
++    state = owner.__dict__.get("_dsv41_opt_state")
++    if state is None:
++        state = {}
++        owner.__dict__["_dsv41_opt_state"] = state
++    return state
++
++
++# Compatibility shim: the validated R2 overlay named 0016 gates
++# DSV41_OPT_ROPE_*; honor them when explicitly set (0016 defaults apply
++# otherwise). _rope_scatter_swa reads these module globals at call time.
++if os.environ.get("DSV41_OPT_ROPE_SCATTER") == "0":
++    _V41_TRITON_ROPE_SCATTER = False
++elif os.environ.get("DSV41_OPT_ROPE_SCATTER") == "1":
++    _V41_TRITON_ROPE_SCATTER = True
++_DSV41_ROPE_MAX_M_RAW = os.environ.get("DSV41_OPT_ROPE_MAX_M")
++if _DSV41_ROPE_MAX_M_RAW:
++    try:
++        _V41_TRITON_ROPE_MAX_M = int(_DSV41_ROPE_MAX_M_RAW)
++    except Exception:  # noqa: BLE001
++        pass
++
++# AscendC 40-AIV fused interleave-RoPE + BF16 SWA KV scatter (1<=M<=192,
++# ACLGraph-safe OpCommand). Falls back to 0016 Triton / production when off or
++# ineligible. .so searched at /workspace/a2_decode_kernels/rope_scatter_a2/
++# (DSV41_OPT_ROPE_SCATTER_A2_SO override, legacy /workspace/rope_scatter_a2_build).
++_DSV41_OPT_ROPE_SCATTER_A2 = os.environ.get("DSV41_OPT_ROPE_SCATTER_A2", "0") == "1"
++_ROPE_SCATTER_A2_INSTALLED = False
++_ROPE_SCATTER_A2_BROKEN = False
++_ROPE_SCATTER_A2_OP = None
++
++
++def _rope_scatter_a2_get_op():
++    global _ROPE_SCATTER_A2_INSTALLED, _ROPE_SCATTER_A2_BROKEN, _ROPE_SCATTER_A2_OP
++    if _ROPE_SCATTER_A2_BROKEN:
++        return None
++    if _ROPE_SCATTER_A2_INSTALLED:
++        return _ROPE_SCATTER_A2_OP
++    _ROPE_SCATTER_A2_INSTALLED = True
++    _cands = []
++    _env_so = os.environ.get("DSV41_OPT_ROPE_SCATTER_A2_SO")
++    if _env_so:
++        _cands.append(_env_so)
++    _cands.append("/workspace/a2_decode_kernels/rope_scatter_a2/lx_rope_scatter.so")
++    _cands.append("/workspace/rope_scatter_a2_build/lx_rope_scatter.so")
++    for _cand in _cands:
++        if os.path.isfile(_cand):
++            try:
++                torch.ops.load_library(_cand)
++                _ROPE_SCATTER_A2_OP = torch.ops.lxr_rope_scatter.run
++                _opt_note("rope_scatter_a2_lib_loaded")
++                return _ROPE_SCATTER_A2_OP
++            except Exception as _exc:  # noqa: BLE001
++                _opt_note(f"rope_scatter_a2_fallback:load:{type(_exc).__name__}")
++    _ROPE_SCATTER_A2_BROKEN = True
++    _opt_note("rope_scatter_a2_fallback:no_so")
++    return None
++
++
++_DSV41_OPT_QB8 = os.environ.get("DSV41_OPT_QB8") == "1"
++try:
++    _DSV41_OPT_QB8_MODE = int(os.environ.get("DSV41_OPT_QB8_MODE", "6"))
++except Exception:  # noqa: BLE001
++    _DSV41_OPT_QB8_MODE = 6
++try:
++    _DSV41_OPT_QB8_MAX_M = int(os.environ.get("DSV41_OPT_QB8_MAX_M", "128"))
++except Exception:  # noqa: BLE001
++    _DSV41_OPT_QB8_MAX_M = 128
++_QB8_LIB_TRIED = False
++_QB8_LIB_OK = False
++_QB8_BROKEN = False
++_QB8_LUT = None
++_QB8_SELFCHECKED = False
++_QB8_APPLIED_PENDING: set[int] = set()
++
++
++def _qb8_load_lib() -> bool:
++    global _QB8_LIB_TRIED, _QB8_LIB_OK, _QB8_LUT
++    if _QB8_LIB_TRIED:
++        return _QB8_LIB_OK
++    _QB8_LIB_TRIED = True
++    _cands = []
++    _env_so = os.environ.get("DSV41_OPT_QB8_SO")
++    if _env_so:
++        _cands.append(_env_so)
++    _cands.append("/workspace/a2_decode_kernels/qkv_a2/qkv910.so")
++    _cands.append("/workspace/qkv_a2_build/qkv910.so")
++    _loaded = False
++    _last_exc = None
++    for _cand in _cands:
++        try:
++            torch.ops.load_library(_cand)
++            _loaded = True
++            break
++        except Exception as exc:  # noqa: BLE001
++            _last_exc = exc
++    if not _loaded:
++        _opt_note(f"qb8_fallback:load_{type(_last_exc).__name__}")
++        return _QB8_LIB_OK
++    try:
++        _idx = torch.arange(64, dtype=torch.int32)
++        _flip = (2 * (_idx % 2) - 1).float()
++        _QB8_LUT = torch.cat([4 * (_idx ^ 1), _flip.view(torch.int32)]).npu()
++        _QB8_LIB_OK = True
++        _opt_note("qb8_lib_loaded")
++    except Exception as exc:  # noqa: BLE001
++        _opt_note(f"qb8_fallback:load_{type(exc).__name__}")
++    return _QB8_LIB_OK
++
++
++def _qb8_pack_query(w_nd, ws):
++    # w_nd logical (1280,4096) int8; verbatim ref qkv.pack_query(parts=2).
++    kn = torch_npu.npu_format_cast(w_nd, 2) if torch_npu.get_npu_format(w_nd) != 2 else w_nd
++    weights = kn.t().contiguous().view(8, 512, 40, 32)
++    blocks = [a.transpose(1, 2).contiguous().view(8, -1) for a in weights.split((256, 256), dim=1)]
++    return torch.cat(blocks, dim=1).contiguous(), ws
++
++
++def _qb8_selfcheck(attn, packed_w, packed_ws) -> bool:
++    global _QB8_SELFCHECKED, _QB8_BROKEN
++    if _QB8_SELFCHECKED:
++        return not _QB8_BROKEN
++    _QB8_SELFCHECKED = True
++    try:
++        # M=6 (original path) always; M=24 (R3 tiled path) only when the
++        # gate allows it -- the R2 kernel rejects t outside {5,6} and
++        # must never be probed at M=24 (its TORCH_CHECK would poison
++        # the process-wide broken flag).
++        sizes = [(6, "")]
++        if _DSV41_OPT_QB8_MAX_M >= 24:
++            sizes.append((24, "_M24"))
++        lin = attn.wq_b
++        for m, suffix in sizes:
++            g = torch.Generator(device="npu").manual_seed(4242 if m == 6 else 4242 + m)
++            qr = torch.randn((m, 1280), generator=g, device="npu").bfloat16()
++            qi, qs = torch_npu.npu_dynamic_quant(qr)
++            phase = torch.randn((m, 32), generator=g, device="npu").repeat_interleave(2, dim=-1).view(m, 1, 1, 64)
++            cos, sin = phase.cos().contiguous(), phase.sin().contiguous()
++            y = torch_npu.npu_quant_matmul(
++                qi, lin.weight.detach(), lin.weight_scale.detach(),
++                pertoken_scale=qs, output_dtype=torch.bfloat16)
++            yr = y.view(m, 1, 8, 512)
++            torch.ops._C_ascend.inplace_partial_rotary_mul(yr, cos, sin, "interleave", [448, 512])
++            got = torch.ops.lxr_qkv910.query_rope(
++                qi, qs, packed_w, packed_ws, cos, sin, _QB8_LUT, _DSV41_OPT_QB8_MODE)
++            ok = bool(torch.equal(got.cpu(), yr.view(m, 8, 512).cpu()))
++            _opt_note(f"qb8_selfcheck_pass{suffix}" if ok else f"qb8_selfcheck_fail{suffix}")
++            if not ok:
++                _QB8_BROKEN = True
++                return False
++        return True
++    except Exception as exc:  # noqa: BLE001
++        _opt_note(f"qb8_selfcheck_error:{type(exc).__name__}")
++        _QB8_BROKEN = True
++        return False
++
++
++def _qb8_get_packed(owner, attn):
++    """Cached packed (weights, scales) for this layer's wq_b, or None."""
++    state = _opt_state(owner)
++    if "qb8_packed" in state:
++        return state["qb8_packed"] or None
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return None  # never build/allocate during capture
++    except Exception:  # noqa: BLE001
++        pass
++    packed = False
++    try:
++        if _qb8_load_lib() and not _QB8_BROKEN:
++            lin = attn.wq_b
++            w = lin.weight.detach()
++            ws = lin.weight_scale.detach()
++            if getattr(lin, "bias", None) is not None:
++                _opt_note("qb8_fallback:bias_present")
++            elif w.dtype != torch.int8 or ws.dtype != torch.bfloat16 or ws.numel() != 4096:
++                _opt_note("qb8_fallback:weight_dtype_scale")
++            else:
++                w_nd = torch_npu.npu_format_cast(w, 2)
++                if tuple(w_nd.shape) == (4096, 1280):
++                    w_nd = w_nd.t().contiguous()
++                if tuple(w_nd.shape) != (1280, 4096):
++                    _opt_note(f"qb8_fallback:wshape{','.join(str(s) for s in w.shape)}")
++                else:
++                    pw, pws = _qb8_pack_query(w_nd.contiguous(), ws.flatten().contiguous())
++                    if _qb8_selfcheck(attn, pw, pws):
++                        packed = (pw, pws)
++                        _opt_note("qb8_packed")
++    except Exception as exc:  # noqa: BLE001
++        _opt_note(f"qb8_fallback:pack_{type(exc).__name__}")
++        packed = False
++    state["qb8_packed"] = packed
++    return packed or None
++
++
++def _qb8_note_applied(t: int) -> None:
++    """Marker qb8_applied_M=<t> (first per M), deferred across capture.
++
++    During ACLGraph capture no file IO may happen (and _opt_note would
++    consume the key without writing), so pending Ms are flushed on the
++    next eager _qb8_apply call. Set adds are capture-safe.
++    """
++    try:
++        capturing = bool(torch.npu.is_current_stream_capturing())
++    except Exception:  # noqa: BLE001
++        capturing = False
++    if capturing:
++        _QB8_APPLIED_PENDING.add(t)
++        return
++    for m in sorted(_QB8_APPLIED_PENDING | {t}):
++        _opt_note(f"qb8_applied_M={m}")
++    _QB8_APPLIED_PENDING.clear()
++
++
++def _qb8_apply(owner, attn, qi, qs, cos, sin):
++    """Fused Q_B + partial RoPE for 1<=T<=QB8_MAX_M; None -> production."""
++    global _QB8_BROKEN
++    if not _DSV41_OPT_QB8 or _QB8_BROKEN:
++        return None
++    try:
++        t = int(qi.size(0)) if qi.dim() >= 1 else 0
++        if not (1 <= t <= _DSV41_OPT_QB8_MAX_M):
++            _opt_note(f"qb8_fallback:M={t}")
++            return None
++        if (cos is None or sin is None or qi.dtype != torch.int8 or qi.size(1) != 1280
++                or cos.dtype != torch.float32 or sin.dtype != torch.float32
++                or cos.dim() < 2 or cos.size(0) < t or cos.size(-1) != 64 or sin.size(-1) != 64
++                or getattr(attn, "nope_head_dim", None) != 448
++                or getattr(attn, "head_dim", None) != 512):
++            _opt_note("qb8_fallback:shape_dtype")
++            return None
++        packed = _qb8_get_packed(owner, attn)
++        if packed is None:
++            return None
++        q = torch.ops.lxr_qkv910.query_rope(
++            qi.contiguous(), qs.contiguous(), packed[0], packed[1],
++            cos, sin, _QB8_LUT, _DSV41_OPT_QB8_MODE)
++        q._lx_qb8_marker = (attn, cos, sin)
++        _qb8_note_applied(t)
++        return q
++    except Exception as exc:  # noqa: BLE001
++        _QB8_BROKEN = True
++        _opt_note(f"qb8_fallback:apply_{type(exc).__name__}")
++        return None
++
++
+ @eager_break_during_capture
+ def dsa_v41_forward(
+     hidden_states: torch.Tensor,
+@@ -591,6 +950,18 @@ class AscendDSAV41Impl:
+ 
+     @staticmethod
+     def _apply_rotary(attn, value, cos, sin, *, inverse=False):
++        # 0019 qb8: Q tensor already rotated by the fused Q_B kernel.
++        # Skip exactly that marked call (identity-matched, forward only);
++        # every other call (KV k_pe, inverse, indexer) stays production.
++        _marker = getattr(value, "_lx_qb8_marker", None)
++        if _marker is not None:
++            try:
++                delattr(value, "_lx_qb8_marker")
++            except Exception:  # noqa: BLE001
++                pass
++            if not inverse and _marker[0] is attn and _marker[1] is cos and _marker[2] is sin:
++                _opt_note("qb8_rotary_skipped")
++                return value
+         return DeviceOperator.apply_partial_rotary_inplace(
+             value, cos, sin, start=attn.nope_head_dim, end=attn.head_dim, inverse=inverse
+         )
+@@ -719,7 +1090,9 @@ class AscendDSAV41Impl:
+                     qr = projection.quantize(qr)
+                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+                 else:
+-                    q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
++                    _qi, _qs = torch_npu.npu_dynamic_quant(qr)
++                    _qq = _qb8_apply(self, attn, _qi, _qs, cos, sin)
++                    q = _qq if _qq is not None else attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+                 raw_kv = attn.wkv(hidden_states)
+                 kv_written = (
+                     start_swa_cache_write is None
+@@ -902,7 +1275,8 @@ class AscendDSAV41Impl:
+                     finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+                 elif not write_cache_on_main:
+                     self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+-        q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
++        _qq = _qb8_apply(self, attn, q_b_quant, q_b_scale, cos, sin)
++        q = _qq if _qq is not None else wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+         main_stream.wait_stream(aux_stream)
+         if write_cache_on_main and start_swa_cache_write is None:
+             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
+index d186ddee0..757ea6172 100644
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
+ 
+ import regex as re
+ import torch
++from vllm.utils.torch_utils import direct_register_custom_op
++import torch_npu
+ import vllm.envs as envs
+ from torch import nn
+ from transformers import PretrainedConfig
+@@ -288,6 +290,13 @@ class DeepseekV41MoE(nn.Module):
+             prefix=f"{prefix}.gate",
+             return_bias=False,
+         )
++        if (
++            os.environ.get("DSV41_OPT_MHC", "0") == "1"
++            and os.environ.get("DSV41_OPT_MHC_FUSE_GATE", "0") == "1"
++            and self.n_routed_experts == 384
++            and config.hidden_size == 5120
++        ):
++            self.gate.skip_weight_nz_conversion = True
+ 
+         # Keep the configured placement for static snapshots and other MoE backends.
+         ascend_config = get_ascend_config()
+@@ -428,6 +437,7 @@ class DeepseekV41MoE(nn.Module):
+         hidden_states: torch.Tensor,
+         input_ids: torch.Tensor | None = None,
+         already_sequence_parallel: bool = False,
++        precomputed_router_logits: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         num_tokens, hidden_dim = hidden_states.shape
+         hidden_states = hidden_states.view(-1, hidden_dim)
+@@ -437,9 +447,14 @@ class DeepseekV41MoE(nn.Module):
+         # reduce_scatter instead of chunking here.
+         if self.is_sequence_parallel and not already_sequence_parallel:
+             hidden_states = sp_shard(hidden_states)
++            if precomputed_router_logits is not None:
++                precomputed_router_logits = sp_shard(precomputed_router_logits)
+ 
+         # An internal router applies the gate inside the MoE runner.
+-        router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
++        if precomputed_router_logits is not None:
++            router_logits = precomputed_router_logits
++        else:
++            router_logits = hidden_states if self.experts.is_internal_router else self.gate(hidden_states)
+         fused_moe_out = self.experts(
+             hidden_states=hidden_states,
+             router_logits=router_logits,
+@@ -1176,6 +1191,433 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
+     return mc2 is not None and typing.cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
+ 
+ 
++
++# --- 0017 (R2 mhc_a2): fused AscendC HcPost+HcPre, mode 204 (DSV41_OPT_MHC=1,
++# DSV41_OPT_MHC_MAX_M=96). .so searched at
++# /workspace/a2_decode_kernels/mhc_a2/mhc_a2.so (DSV41_OPT_MHC_SO override,
++# legacy /workspace/mhc_a2_build fallback). Missing .so or M>gate falls
++# back to the vendor hc_post/hc_pre chain (fail-safe).
++_MHC_OPT_STATE = {"loaded": False, "failed": False, "fused": 0, "markers": set()}
++
++
++def _mhc_marker(msg):
++    if msg in _MHC_OPT_STATE["markers"]:
++        return
++    _MHC_OPT_STATE["markers"].add(msg)
++    try:
++        with open("/workspace/logs/dsv41_opt_markers.log", "a", encoding="utf-8") as fh:
++            fh.write(msg + "\n")
++    except OSError:
++        pass
++    print(msg, flush=True)
++
++
++def _mhc_opt_enabled():
++    return os.environ.get("DSV41_OPT_MHC", "0") == "1"
++
++
++def _mhc_max_m():
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_MAX_M", "96"))
++    except ValueError:
++        return 96
++
++
++def _mhc_so_candidates():
++    cands = []
++    env_so = os.environ.get("DSV41_OPT_MHC_SO")
++    if env_so:
++        cands.append(env_so)
++    cands.append("/workspace/a2_decode_kernels/mhc_a2/mhc_a2.so")
++    cands.append("/workspace/mhc_a2_build/mhc_a2.so")
++    return cands
++
++
++def _mhc_ensure_loaded():
++    st = _MHC_OPT_STATE
++    if st["loaded"] or st["failed"]:
++        return st["loaded"]
++    last_exc = None
++    for cand in _mhc_so_candidates():
++        try:
++            torch.ops.load_library(cand)
++            st["loaded"] = True
++            break
++        except Exception as exc:  # noqa: BLE001
++            last_exc = exc
++    if not st["loaded"]:
++        st["failed"] = True
++        _mhc_marker(f"mhc_fallback:load_failed:{type(last_exc).__name__}")
++    else:
++        if hasattr(torch.ops.lxr_mhc910_exact, "preallocate_workspace"):
++            try:
++                _ws_max_m = max(_mhc_max_m(), 96)
++                _ws_dev = torch.npu.current_device()
++                _ws_ptr = int(torch.ops.lxr_mhc910_exact.preallocate_workspace(_ws_max_m, _ws_dev))
++                _mhc_marker(
++                    f"mhc_ws_prealloc:M={_ws_max_m}:dev={_ws_dev}:"
++                    f"mod512={_ws_ptr % 512}:mod2m={_ws_ptr % (2 << 20)}"
++                )
++            except Exception as exc:  # noqa: BLE001
++                _mhc_marker(f"mhc_ws_prealloc_err:{type(exc).__name__}:{exc}")
++        if _mhc_gate_enabled():
++            _mhc_install_gate_hook()
++    return st["loaded"]
++
++
++def _mhc_capture_max_m():
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_CAPTURE_MAX_M", "96"))
++    except ValueError:
++        return 96
++
++
++def _mhc_handles(layer, x, residual, mixes, projection, scale, base, norm):
++    if not _mhc_opt_enabled():
++        return False
++    n = x.shape[0] if x.ndim == 2 else -1
++    if n > _mhc_max_m():
++        _mhc_marker(f"mhc_fallback_max_m M={n} gate={_mhc_max_m()}")
++        return False
++    if n > _mhc_capture_max_m() and torch.npu.is_current_stream_capturing():
++        _mhc_marker(f"mhc_fallback_capture_max_m M={n} gate={_mhc_capture_max_m()}")
++        return False
++    h = layer.hidden_size
++    if not (x.device.type == "npu" and x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
++        return False
++    if x.ndim != 2 or x.shape[1] != h or residual.shape != (n, 4, h):
++        return False
++    if layer.hc_mult != 4 or layer.hc_sinkhorn_iters != 20:
++        return False
++    if layer._supports_deepgemm_mega_mhc(x, residual, norm):
++        return False
++    args = (x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base, norm.weight)
++    return all(t.is_contiguous() for t in args)
++
++
++def _mhc_dq_enabled():
++    return os.environ.get("DSV41_OPT_MHC_FUSE_DQ", "0") == "1"
++
++
++def _mhc_gate_enabled():
++    return os.environ.get("DSV41_OPT_MHC_FUSE_GATE", "0") == "1"
++
++
++def _mhc_gate_max_m():
++    try:
++        return int(os.environ.get("DSV41_OPT_MHC_GATE_MAX_M", "96"))
++    except ValueError:
++        return 96
++
++
++def _mhc_install_gate_hook():
++    if _MHC_OPT_STATE.get("gate_hook_installed"):
++        return
++    try:
++        from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
++    except Exception as exc:  # noqa: BLE001
++        _mhc_marker(f"mhc_gate_hook_fail:{type(exc).__name__}")
++        return
++    orig_fwd = AscendGateLinear.forward
++    if getattr(orig_fwd, "_lxr_gate_hooked", False):
++        _MHC_OPT_STATE["gate_hook_installed"] = True
++        return
++
++    def _hooked_fwd(self, x):
++        gc = getattr(torch_npu, "_lxr_mhc_gate_cache", None)
++        if gc is not None and gc[0] == x.data_ptr() and gc[1] == tuple(x.shape):
++            out = gc[2]
++            _mhc_marker(f"mhc_gate_fused_hit M={x.shape[0]}")
++            return out if not self.return_bias else (out, None)
++        return orig_fwd(self, x)
++
++    _hooked_fwd._lxr_gate_hooked = True
++    AscendGateLinear.forward = _hooked_fwd
++    _MHC_OPT_STATE["gate_hook_installed"] = True
++    _mhc_marker("mhc_gate_hook_installed")
++
++
++def _mhc_fused(layer, x, residual, mixes, projection, scale, base, norm, *, emit_q=False, w_gate=None):
++    if not _mhc_ensure_loaded():
++        return None
++    use_q = emit_q and _mhc_dq_enabled() and hasattr(torch.ops.lxr_mhc910_exact, "forward_q")
++    use_gate = (
++        use_q
++        and w_gate is not None
++        and _mhc_gate_enabled()
++        and x.shape[0] <= _mhc_gate_max_m()
++        and hasattr(torch.ops.lxr_mhc910_exact, "forward_q_gate")
++    )
++    gate_entry = None
++    if use_gate:
++        out = torch.ops.lxr_mhc910_exact.forward_q_gate(
++            x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
++            norm.weight, w_gate, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++        nr, y, yq, ys, logits, post, comb, pre = out[:8]
++        dq_entry = (y.data_ptr(), tuple(y.shape), yq, ys)
++        gate_entry = (y.data_ptr(), tuple(y.shape), logits)
++    elif use_q:
++        out = torch.ops.lxr_mhc910_exact.forward_q(
++            x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
++            norm.weight, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++        nr, y, yq, ys, post, comb, pre = out[:7]
++        dq_entry = (y.data_ptr(), tuple(y.shape), yq, ys)
++    else:
++        out = torch.ops.lxr_mhc910_exact.forward(
++            x, residual, mixes.pre, mixes.post, mixes.comb, projection, scale, base,
++            norm.weight, layer.norm_eps, layer.hc_eps, layer.hc_sinkhorn_iters, 204)
++        nr, y, post, comb, pre = out[:5]
++        dq_entry = None
++    st = _MHC_OPT_STATE
++    st["fused"] += 1
++    if st["fused"] == 1:
++        _mhc_marker(f"mhc_fused_applied M={x.shape[0]} q={int(use_q)} gate={int(use_gate)}")
++    if use_gate:
++        _mhc_marker(f"mhc_gate_emitted M={x.shape[0]}")
++    if st["fused"] == 85:
++        _mhc_marker("mhc_boundaries_per_step>=85")
++    if st["fused"] == 170:
++        _mhc_marker("mhc_boundaries_2steps>=170")
++    if w_gate is not None:
++        return nr, y, MHCMixes(pre=pre, post=post, comb=comb), dq_entry, gate_entry
++    return nr, y, MHCMixes(pre=pre, post=post, comb=comb), dq_entry
++
++
++
++# --- Dynamo-safe custom ops wrapping mhc_a2 for FULL_DECODE_ONLY (A3) ---
++def _mhc_log_a3(msg: str) -> None:
++    st = _MHC_OPT_STATE
++    if msg in st["markers"]:
++        return
++    pending = st.setdefault("pending_a3", set())
++    try:
++        if torch.npu.is_current_stream_capturing():
++            pending.add(msg)
++            return
++    except Exception:
++        pass
++    to_write = []
++    if pending:
++        for p in sorted(pending):
++            if p not in st["markers"]:
++                st["markers"].add(p)
++                to_write.append(p)
++        pending.clear()
++    if msg not in st["markers"]:
++        st["markers"].add(msg)
++        to_write.append(msg)
++    if not to_write:
++        return
++    try:
++        logp = os.environ.get("DSV41_OPT_MARKERS_LOG", "/tmp/dsv41_opt_markers.log")
++        with open(logp, "a", encoding="utf-8") as fh:
++            for line in to_write:
++                fh.write(line + "\n")
++    except OSError:
++        pass
++
++
++def _mhc_a3_load(dev_idx: int) -> bool:
++    ok = _mhc_ensure_loaded()
++    if ok and not _MHC_OPT_STATE.get("ws_prealloc"):
++        try:
++            if not torch.npu.is_current_stream_capturing():
++                torch.ops.lxr_mhc910_exact.preallocate_workspace(_mhc_max_m(), dev_idx)
++                _MHC_OPT_STATE["ws_prealloc"] = True
++                _mhc_log_a3(f"mhc_ws_prealloc max_m={_mhc_max_m()}")
++        except Exception:
++            pass
++    return ok
++
++
++def _dsv41_mhc_step_impl(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    n = x.shape[0]
++    cap = False
++    try:
++        cap = torch.npu.is_current_stream_capturing()
++    except Exception:
++        pass
++    limit = _mhc_capture_max_m() if cap else _mhc_max_m()
++    if (
++        _mhc_opt_enabled()
++        and 1 <= n <= limit
++        and x.ndim == 2
++        and x.shape[1] == 5120
++        and residual.shape == (n, 4, 5120)
++        and x.dtype == torch.bfloat16
++        and residual.dtype == torch.bfloat16
++        and norm_weight.dtype == torch.bfloat16
++        and hc_sinkhorn_iters == 20
++        and _mhc_a3_load(x.device.index or 0)
++        and x.is_contiguous()
++        and residual.is_contiguous()
++        and pre.is_contiguous()
++        and post.is_contiguous()
++        and comb.is_contiguous()
++        and hc_fn.is_contiguous()
++        and hc_scale.is_contiguous()
++        and hc_base.is_contiguous()
++        and norm_weight.is_contiguous()
++    ):
++        out = torch.ops.lxr_mhc910_exact.forward(
++            x, residual, pre, post, comb, hc_fn, hc_scale, hc_base,
++            norm_weight, norm_eps, hc_eps, hc_sinkhorn_iters, 204,
++        )
++        _mhc_log_a3(f"mhc_fused_applied M={n}")
++        return out[0], out[1], out[2], out[3], out[4]
++
++    nr = torch.ops._C_ascend.npu_hc_post(
++        x.unsqueeze(0), residual.unsqueeze(0), post.unsqueeze(0), comb.unsqueeze(0)
++    ).squeeze(0)
++    y0, np_, nc_, na_ = torch.ops._C_ascend.npu_hc_pre_v3(
++        nr, hc_fn, hc_scale, hc_base, pre,
++        hc_mult=4, hc_sinkhorn_iters=hc_sinkhorn_iters, norm_eps=norm_eps, hc_eps=hc_eps,
++    )
++    y = torch_npu.npu_rms_norm(y0, norm_weight, epsilon=norm_eps)[0]
++    return nr, y, np_, nc_, na_
++
++
++def _dsv41_mhc_step_fake(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    return (
++        torch.empty_like(residual),
++        torch.empty_like(x),
++        torch.empty_like(post),
++        torch.empty_like(comb),
++        torch.empty_like(pre),
++    )
++
++
++def _dsv41_mhc_gate_step_impl(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    gate_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    n = x.shape[0]
++    cap = False
++    try:
++        cap = torch.npu.is_current_stream_capturing()
++    except Exception:
++        pass
++    limit = min(_mhc_gate_max_m(), _mhc_capture_max_m() if cap else _mhc_max_m())
++    if (
++        _mhc_opt_enabled()
++        and _mhc_gate_enabled()
++        and 1 <= n <= limit
++        and x.ndim == 2
++        and x.shape[1] == 5120
++        and residual.shape == (n, 4, 5120)
++        and tuple(gate_weight.shape) == (384, 5120)
++        and x.dtype == torch.bfloat16
++        and residual.dtype == torch.bfloat16
++        and norm_weight.dtype == torch.bfloat16
++        and gate_weight.dtype == torch.bfloat16
++        and hc_sinkhorn_iters == 20
++        and _mhc_a3_load(x.device.index or 0)
++        and x.is_contiguous()
++        and residual.is_contiguous()
++        and pre.is_contiguous()
++        and post.is_contiguous()
++        and comb.is_contiguous()
++        and hc_fn.is_contiguous()
++        and hc_scale.is_contiguous()
++        and hc_base.is_contiguous()
++        and norm_weight.is_contiguous()
++        and gate_weight.is_contiguous()
++        and torch_npu.get_npu_format(gate_weight) == 2
++    ):
++        out = torch.ops.lxr_mhc910_exact.forward_gate(
++            x, residual, pre, post, comb, hc_fn, hc_scale, hc_base,
++            norm_weight, gate_weight, norm_eps, hc_eps, hc_sinkhorn_iters, 204,
++        )
++        _mhc_log_a3(f"mhc_fused_gate_applied M={n}")
++        return out[0], out[1], out[2], out[3], out[4], out[5]
++
++    _mhc_log_a3(f"mhc_gate_skip M={n} lim={limit} fmt={torch_npu.get_npu_format(gate_weight)} contig={gate_weight.is_contiguous()}")
++    nr, y, np_, nc_, na_ = _dsv41_mhc_step_impl(
++        x, residual, pre, post, comb, hc_fn, hc_scale, hc_base,
++        norm_weight, norm_eps, hc_eps, hc_sinkhorn_iters,
++    )
++    logits = torch.mm(y, gate_weight.t(), out_dtype=torch.float32)
++    return nr, y, logits, np_, nc_, na_
++
++
++def _dsv41_mhc_gate_step_fake(
++    x: torch.Tensor,
++    residual: torch.Tensor,
++    pre: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    norm_weight: torch.Tensor,
++    gate_weight: torch.Tensor,
++    norm_eps: float,
++    hc_eps: float,
++    hc_sinkhorn_iters: int,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    return (
++        torch.empty_like(residual),
++        torch.empty_like(x),
++        torch.empty((x.shape[0], gate_weight.shape[0]), dtype=torch.float32, device=x.device),
++        torch.empty_like(post),
++        torch.empty_like(comb),
++        torch.empty_like(pre),
++    )
++
++
++direct_register_custom_op(
++    op_name="dsv41_mhc_step",
++    op_func=_dsv41_mhc_step_impl,
++    mutates_args=[],
++    fake_impl=_dsv41_mhc_step_fake,
++    dispatch_key="PrivateUse1",
++)
++
++direct_register_custom_op(
++    op_name="dsv41_mhc_gate_step",
++    op_func=_dsv41_mhc_gate_step_impl,
++    mutates_args=[],
++    fake_impl=_dsv41_mhc_gate_step_fake,
++    dispatch_key="PrivateUse1",
++)
++
+ class DeepseekV41DecoderLayer(nn.Module):
+     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
+ 
+@@ -1325,6 +1767,34 @@ class DeepseekV41DecoderLayer(nn.Module):
+ 
+     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
+         norm = self.post_attention_layernorm
++        if _mhc_opt_enabled():
++            if (
++                _mhc_gate_enabled()
++                and isinstance(self.mlp, DeepseekV41MoE)
++                and not self.mlp.hash
++                and not hasattr(self.mlp.gate, "weight_fp32")
++                and self.mlp.gate.bias is None
++                and self.mlp.gate.weight.dtype == torch.bfloat16
++                and self.mlp.gate.out_dtype == torch.float32
++                and tuple(self.mlp.gate.weight.shape) == (384, 5120)
++            ):
++                r2, y2, logits, np_, nc_, na_ = torch.ops.vllm.dsv41_mhc_gate_step(
++                    x, residual, attn_mixes.pre, attn_mixes.post, attn_mixes.comb,
++                    self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm.weight,
++                    self.mlp.gate.weight, self.norm_eps, self.hc_eps, self.hc_sinkhorn_iters,
++                )
++                y2 = self.mlp(
++                    y2, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel,
++                    precomputed_router_logits=logits,
++                )
++                return r2, y2, MHCMixes(pre=na_, post=np_, comb=nc_)
++            r2, y2, np_, nc_, na_ = torch.ops.vllm.dsv41_mhc_step(
++                x, residual, attn_mixes.pre, attn_mixes.post, attn_mixes.comb,
++                self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, norm.weight,
++                self.norm_eps, self.hc_eps, self.hc_sinkhorn_iters,
++            )
++            y2 = self.mlp(y2, input_ids=input_ids, already_sequence_parallel=self.use_sequence_parallel)
++            return r2, y2, MHCMixes(pre=na_, post=np_, comb=nc_)
+         if self._supports_deepgemm_mega_mhc(x, residual, norm):
+             args = self._mega_mhc_args(
+                 x,
+@@ -1365,7 +1835,16 @@ class DeepseekV41DecoderLayer(nn.Module):
+     def _try_fuse_attention_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState):
+         norm = self.input_layernorm
+         # Engram must update the materialized residual before attention.
+-        if self.engram is not None or not self._supports_deepgemm_mega_mhc(x, residual, norm):
++        if self.engram is not None:
++            return None
++        if _mhc_opt_enabled():
++            r2, y2, np_, nc_, na_ = torch.ops.vllm.dsv41_mhc_step(
++                x, residual, ffn_mixes.pre, ffn_mixes.post, ffn_mixes.comb,
++                self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, norm.weight,
++                self.norm_eps, self.hc_eps, self.hc_sinkhorn_iters,
++            )
++            return r2, (y2, MHCMixes(pre=na_, post=np_, comb=nc_))
++        if not self._supports_deepgemm_mega_mhc(x, residual, norm):
+             return None
+         args = self._mega_mhc_args(
+             x,
+@@ -1418,18 +1897,28 @@ class DeepseekV41DecoderLayer(nn.Module):
+         next_layer: DeepseekV41DecoderLayer | None = None,
+     ):
+         packed_qkv = None
++        dq_entry = None
+         if mhc_state is None or mhc_state.attention_inputs is None:
+             x, attn_mixes = self._prepare_attention_input(hidden_states, pre_mix)
+         else:
+             x, attn_mixes = mhc_state.attention_inputs
+             mhc_state.attention_inputs = None
+             packed_qkv, mhc_state.attention_qkv = mhc_state.attention_qkv, None
++            dq_entry = getattr(mhc_state, "_lxr_mhc_dq_cache", None)
++            mhc_state._lxr_mhc_dq_cache = None
+         if self.use_sequence_parallel:
+             x = sp_all_gather(x)[: positions.shape[0]]
+-        if packed_qkv is None:
+-            x = self.self_attn(positions, x, llama_4_scaling)
+-        else:
+-            x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
++        prev_dq = getattr(torch_npu, "_lxr_mhc_dq_cache", None) if dq_entry is not None else None
++        if dq_entry is not None:
++            torch_npu._lxr_mhc_dq_cache = dq_entry
++        try:
++            if packed_qkv is None:
++                x = self.self_attn(positions, x, llama_4_scaling)
++            else:
++                x = self.self_attn(positions, x, llama_4_scaling, packed_qkv=packed_qkv)
++        finally:
++            if dq_entry is not None:
++                torch_npu._lxr_mhc_dq_cache = prev_dq
+         if self.use_sequence_parallel and not getattr(self, "fuse_o_proj_mm_reduce_scatter", False):
+             x = sp_reduce_scatter(x)
+         image_token_mask = mhc_state.image_token_mask if mhc_state is not None else None
+diff --git a/vllm_ascend/ops/fused_moe/fused_moe.py b/vllm_ascend/ops/fused_moe/fused_moe.py
+index 4c184aeaf..32faa5de1 100644
+--- a/vllm_ascend/ops/fused_moe/fused_moe.py
++++ b/vllm_ascend/ops/fused_moe/fused_moe.py
+@@ -533,6 +533,15 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+         # The runner must recompute router_logits via the gate.
+         return self.gate is not None
+ 
++    def _has_precomputed_router_logits(self, router_logits: torch.Tensor) -> bool:
++        gate = self.gate
++        return (
++            gate is not None
++            and router_logits.ndim == 2
++            and router_logits.shape[-1] == gate.output_size
++            and router_logits.dtype == torch.float32
++        )
++
+     @property
+     def use_dp_chunking(self) -> bool:
+         """Ascend uses its own forward_impl path, not the FlashInfer Cutlass
+@@ -790,7 +799,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+         # The milestones are consumed only by the shared-expert side stream,
+         # which runs only when multistream overlap is enabled; skip the record
+         # (notably slow host-side) when it is off.
+-        if self.is_internal_router:
++        if self.is_internal_router and not self._has_precomputed_router_logits(router_logits):
+             router_input = self._prepare_router_input(shared_hidden_states, router_logits)
+             # Release shared Vector/AIV preparation only after the router input
+             # Cast. It then overlaps the Cube-heavy gate matmul instead of
+@@ -873,7 +882,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
+                 return None, routed_out
+             shared_hidden_states = shared_experts_input if shared_experts_input is not None else hidden_states
+             if self.ascend_shared_experts is None:
+-                if self.is_internal_router:
++                if self.is_internal_router and not self._has_precomputed_router_logits(router_logits):
+                     router_logits = self._compute_router_logits(hidden_states, router_logits)
+                 return self.routed_experts.forward_impl(
+                     hidden_states=hidden_states,
+diff --git a/vllm_ascend/quantization/methods/w4a8/w4a8.py b/vllm_ascend/quantization/methods/w4a8/w4a8.py
+index 526005ce5..c51404bc0 100644
+--- a/vllm_ascend/quantization/methods/w4a8/w4a8.py
++++ b/vllm_ascend/quantization/methods/w4a8/w4a8.py
+@@ -744,3 +744,497 @@ class AscendW4A8DynamicLinearMethod(AscendLinearScheme):
+         layer.weight_scale.data = layer.weight_scale_fp32.view(torch.int32).to(torch.int64)
+         layer.weight_offset.data = layer.weight_offset.data.flatten()
+         layer.scale_bias.data = layer.scale_bias.data.sum(dim=1).contiguous()
++
++
++# ===========================================================================
++# 0018 (R2/R4 ep20_mid): EP8 W4A8 NZ routed experts (1<=T<=48, 20-block grid, 910B3).
++# Adapted from ref runner/ep8910.py (AllGatherCommImpl path, v0.35.0rc1) with
++# fixed grid-20 plans proven bitwise in R2 #2A L1. Env-gated by
++# DSV41_OPT_EP8_MOE=1; with the env off this block is inert and apply() is
++# byte-identical to production. Any ineligibility, layout mismatch or
++# load-time bitwise-validation failure falls back to the production apply
++# (fail-safe, never raises into serving). Kernel .so searched at
++# /workspace/a2_decode_kernels/ep8_a2/ep20_op.so (DSV41_OPT_EP8_SO override,
++# legacy /workspace/ep8_a2_build fallback).
++# ===========================================================================
++import os as _ep20_os
++
++_EP20_ENABLED = _ep20_os.environ.get("DSV41_OPT_EP8_MOE") == "1"
++_EP20_MODES = {48: (6, 6, 128, 512, 0, 4, 4), 16: (5, 3, 256, 256, 2, 2, 5)}
++try:
++    _EP20_MAX_T = int(_ep20_os.environ.get("DSV41_OPT_EP8_MAX_T", "48"))
++except ValueError:
++    _EP20_MAX_T = 48
++_EP20_NOTES: set = set()
++_EP20_VALIDATED: dict = {}
++_EP20_DISABLED = False
++_EP20_INSTALLED = False
++
++
++def _ep20_note(key: str) -> None:
++    if key in _EP20_NOTES:
++        return
++    _EP20_NOTES.add(key)
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return
++    except Exception:  # noqa: BLE001
++        pass
++    try:
++        with open(_ep20_os.environ.get("DSV41_OPT_MARKERS_LOG", "/tmp/dsv41_opt_markers.log"), "a", encoding="utf-8") as fh:
++            fh.write(f"{key}\n")
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def _ep20_layout(layer, e) -> bool:
++    dev = layer.w13_weight.device
++    if dev.type != "npu":
++        return False
++    for name, dtype, dims in (
++        ("w13_weight", torch.int32, (e, 5120, 576)),
++        ("w2_weight", torch.int32, (e, 2304, 640)),
++        ("w13_weight_scale", torch.int64, (e, 4608)),
++        ("w2_weight_scale", torch.int64, (e, 1, 5120)),
++        ("w13_scale_bias", torch.float32, (e, 4608)),
++        ("w2_scale_bias", torch.float32, (e, 5120)),
++    ):
++        w = getattr(layer, name, None)
++        if (not isinstance(w, torch.Tensor) or tuple(w.shape) != dims or w.dtype != dtype
++                or w.device != dev or not w.is_contiguous() or w.data_ptr() % 32):
++            return False
++        if name.endswith("_weight") and torch_npu.get_npu_format(w) != 29:
++            return False
++    return True
++
++
++def _ep20_run(layer, x, ids, p, e, rank, record):
++    ops = torch.ops.lxr_ep8
++    _, _, up_block, down_block, up_sched, down_sched, split = _EP20_MODES[e]
++    first = record()
++    mid, sm, idx, tags = ops.up(
++        x, ids, layer.w13_weight, layer.w13_weight_scale, layer.w13_scale_bias,
++        rank * e, up_block, up_sched)
++    second = record()
++    raw = ops.down(mid, tags, layer.w2_weight, layer.w2_weight_scale, down_block, down_sched)
++    third = record()
++    result = ops.combine(raw, layer.w2_scale_bias, sm, idx, tags, p, split)
++    return result, first, second, third
++
++
++@torch.inference_mode()
++def _ep20_validate(method, layer) -> None:
++    from types import SimpleNamespace as _NS
++
++    w = getattr(layer, "w13_weight", None)
++    if w is None or w.ndim != 3 or w.size(0) not in _EP20_MODES:
++        return
++    e = int(w.size(0))
++    if not _ep20_layout(layer, e):
++        raise RuntimeError("Unexpected EP8 W4A8 expert shape, format or scale")
++    if torch.npu.is_current_stream_capturing():
++        raise RuntimeError("Validate local expert weights before graph capture")
++    cfg = layer.moe_config
++    rank = cfg.ep_rank
++    t, k = _EP20_MODES[e][:2]
++    if (not 0 <= rank < 8 or (cfg.ep_size, cfg.tp_size, cfg.num_experts, cfg.num_local_experts,
++                              cfg.experts_per_token) != (8, 1, e * 8, e, k)):
++        raise RuntimeError("EP8 requires eight ranks and full local experts")
++    first = rank * e
++    owner = layer.ascend_expert_map
++    expected = torch.full((8 * e,), -1, dtype=torch.int32, device="cpu")
++    expected[first:first + e] = torch.arange(e, dtype=torch.int32, device="cpu")
++    if owner is None or owner.device != w.device or not torch.equal(owner.cpu(), expected):
++        raise RuntimeError("EP8 needs contiguous expert IDs without redundancy or rebalancing")
++    gen = torch.Generator(device=w.device).manual_seed(6100 + len(_EP20_VALIDATED))
++    ctx = _NS(layer=layer, group_list_type=1)
++    _val_pairs = [(t, s) for s in ("all", "mixed", "empty")]
++    if e == 48 and _EP20_MAX_T >= 24:
++        _val_pairs.append((24, "mixed"))
++    if e == 48 and _EP20_MAX_T >= 96:
++        _val_pairs.append((96, "mixed"))
++    for _vt, scenario in _val_pairs:
++        pos = torch.arange(_vt * k, dtype=torch.int32, device=w.device).view(_vt, k)
++        if scenario == "all":
++            ids = first + (pos * (e - 1)) % e
++        elif scenario == "mixed":
++            ids = torch.where(pos % k == 0, pos % 2 + first, (pos + first + e) % (8 * e))
++        else:
++            ids = (first + e + pos) % (8 * e)
++        x = torch.randn(_vt, 5120, generator=gen, device=w.device, dtype=torch.float32).bfloat16()
++        p = torch.rand(_vt, k, generator=gen, device=w.device, dtype=torch.float32)
++        p = p / p.sum(1, keepdim=True)
++        q, idx, ctx.group_list, sx = torch_npu.npu_moe_init_routing_v2(
++            x, ids, active_num=_vt * k, expert_num=e * 8, expert_tokens_num_type=1,
++            expert_tokens_num_flag=True, active_expert_range=[first, first + e], quant_mode=1)
++        mid, sm = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
++            x=q, weight=[w], weight_scale=[layer.w13_weight_scale], x_scale=sx,
++            group_list=ctx.group_list, weight_assist_matrix=[layer.w13_scale_bias],
++            dequant_mode=0, group_list_type=1, swiglu_limit=10.)
++        raw = method.apply_gmm2(ctx, mid, sm)
++        probs = p * (owner[ids] != -1)
++        ref = torch_npu.npu_moe_token_unpermute(raw, idx.abs(), probs=probs.bfloat16())
++        y = _ep20_run(layer, x, ids, p.contiguous(), e, rank, lambda: None)[0]
++        if not torch.isfinite(ref).all().item() or not torch.equal(y.cpu(), ref.cpu()):
++            raise RuntimeError(f"EP8 W4A8 local validation failed on rank {rank}, E={e}, T={_vt}, {scenario}")
++
++
++def _ep20_eligible(layer, comm, x, ids, weights, e, rank, pointer):
++    """Sequential version of ep8910._eligible returning (ok, reason)."""
++    t, top = _EP20_MODES[e][:2]
++    max_t = _EP20_MAX_T if e == 48 else min(_EP20_MAX_T, 48)
++    cfg = layer.moe_config
++    owner = getattr(layer, "ascend_expert_map", None)
++    checks = [
++        ("owner_map", owner is not None and owner.data_ptr() == pointer),
++        ("ep_rank", cfg.ep_rank == rank),
++        ("tp_ep_sizes", (cfg.tp_size, cfg.ep_size, cfg.pcp_size, cfg.dp_size) == (1, 8, 1, 1)),
++        ("seq_parallel", not cfg.is_sequence_parallel),
++        ("swiglu_limit", cfg.swiglu_limit == 10.),
++        ("dispatcher_topk", comm.token_dispatcher.top_k == top),
++        ("dispatcher_local", comm.token_dispatcher.num_experts_local == e),
++        ("lora", comm.token_dispatcher.lora_context is None),
++        ("eplb", layer.router.eplb_state is None),
++        ("redundant", not layer.global_redundant_expert_num),
++        ("router_on_input", not layer.apply_router_weight_on_input),
++        ("pertoken_scale", layer.ascend_pertoken_scale is None),
++        ("mc2_mask", layer.ascend_mc2_mask is None),
++        ("x_shape", isinstance(x, torch.Tensor) and x.ndim == 2 and 1 <= int(x.shape[0]) <= max_t
++         and int(x.shape[1]) == 5120 and x.dtype == torch.bfloat16
++         and x.is_contiguous() and x.device == layer.w13_weight.device and x.data_ptr() % 32 == 0),
++        ("ids_weights", ids is not None and weights is not None
++         and tuple(ids.shape) == (int(x.shape[0]), top) and tuple(weights.shape) == (int(x.shape[0]), top)
++         and ids.dtype in (torch.int32, torch.int64)
++         and weights.dtype in (torch.bfloat16, torch.float32)
++         and x.device == ids.device == weights.device),
++    ]
++    for name, ok in checks:
++        if not ok:
++            if name == "x_shape" and isinstance(x, torch.Tensor) and x.dim() >= 1 and int(x.shape[0]) > max_t:
++                return False, f"M{int(x.shape[0])}>T{max_t}"
++            return False, name
++    return True, ""
++
++
++def _ep20_aligned(x):
++    return x.contiguous() if x.data_ptr() % 32 == 0 else x.clone(memory_format=torch.contiguous_format)
++
++
++def _ep20_install() -> None:
++    global _EP20_DISABLED, _EP20_INSTALLED
++    if not _EP20_ENABLED or _EP20_INSTALLED:
++        return
++    _EP20_INSTALLED = True
++    cls = AscendW4A8DynamicFusedMoEMethod
++    if getattr(cls.apply, "_lx_ep20", False):
++        return
++    _cands = []
++    _env_so = _ep20_os.environ.get("DSV41_OPT_EP8_SO")
++    if _env_so:
++        _cands.append(_env_so)
++    _cands.append("/workspace/a2_decode_kernels/ep8_a2/ep20_op.so")
++    _cands.append("/workspace/ep8_a2_build/ep20_op.so")
++    _last_exc = None
++    for _cand in _cands:
++        try:
++            torch.ops.load_library(_cand)
++            break
++        except Exception as exc:  # noqa: BLE001
++            _last_exc = exc
++    else:
++        _EP20_DISABLED = True
++        _ep20_note(f"ep20_fallback:load_failed:{type(_last_exc).__name__}")
++        return
++    _ep20_note("ep20_lib_loaded")
++    from functools import wraps as _wraps
++
++    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
++    from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedExpertsResult
++    from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
++
++    orig_apply = cls.apply
++    orig_load = cls.process_weights_after_loading
++
++    @_wraps(orig_load)
++    def _prepare(self, layer):
++        global _EP20_DISABLED
++        result = orig_load(self, layer)
++        if _EP20_DISABLED:
++            return result
++        if (self.quant_method == ASCEND_QUANTIZATION_METHOD and self.tp_size == 1
++                and not self.use_expert_weight_list and self.is_per_channel_weight):
++            try:
++                _ep20_validate(self, layer)
++                e = int(layer.w13_weight.size(0))
++                _EP20_VALIDATED[id(layer)] = (e, layer.moe_config.ep_rank, layer.ascend_expert_map.data_ptr())
++                _ep20_note(f"ep20_validated:E{e}:layers={len(_EP20_VALIDATED)}")
++            except Exception as exc:  # noqa: BLE001
++                _EP20_DISABLED = True
++                _ep20_note(f"ep20_fallback:validate:{type(exc).__name__}")
++        return result
++
++    @_wraps(orig_apply)
++    def _apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
++        data = None if _EP20_DISABLED else _EP20_VALIDATED.get(id(layer))
++        comm = _EXTRA_CTX.moe_comm_method
++        if not (data and shared_experts is None and shared_experts_input is None
++                and type(comm) is AllGatherCommImpl and layer.activation == MoEActivation.SILU
++                and self.supports_fused_activation(layer.activation)):
++            if data and _EP20_ENABLED and not _EP20_DISABLED:
++                _ep20_note("ep20_fallback:comm_or_shared")
++            return orig_apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
++        ok, reason = _ep20_eligible(layer, comm, x, topk_ids, topk_weights, *data)
++        if not ok:
++            _ep20_note(f"ep20_fallback:{reason}")
++            return orig_apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
++        ids = _ep20_aligned(topk_ids.int())
++        p = _ep20_aligned(topk_weights.float())
++        y, e0, e1, e2 = _ep20_run(layer, x, ids, p, data[0], data[1], maybe_record_event)
++        _ep20_note(f"ep20_applied:E{data[0]}:T{x.size(0)}")
++        return FusedExpertsResult(
++            routed_out=y, before_dispatch_evt=e0, before_gmm2_evt=e1,
++            before_combine_evt=e2, shared_activation_overlap_start_evt=e1, group_list_type=1)
++
++    _apply._lx_ep20 = True
++    cls.process_weights_after_loading = _prepare
++    cls.apply = _apply
++    _ep20_note("ep20_installed")
++
++
++if _EP20_ENABLED:
++    try:
++        _ep20_install()
++    except Exception as _ep20_exc:  # noqa: BLE001
++        _EP20_DISABLED = True
++        _ep20_note(f"ep20_fallback:install:{type(_ep20_exc).__name__}")
++
++
++# ===========================================================================
++# 0020 (R4 lx_w8a8_nz): native FRACTAL_NZ (zN) zero-HBM W8A8 linear (910B3).
++# Directly reads CANN format=29 INT8 weights in-place (+0 MiB HBM) across
++# 5 production linear shapes (wq_a/shared_gate_up/shared_down/indexer_wq_b
++# M<=48, wkv M<=16). Env-gated by DSV41_OPT_W8A8_NZ=1; inert when off.
++# Kernel .so searched at /workspace/a2_decode_kernels/w8a8_nz/lx_w8a8_nz.so
++# (DSV41_OPT_W8A8_NZ_SO override, legacy /workspace/w8a8_nz_build fallback).
++# ===========================================================================
++_W8NZ_ENABLED = _ep20_os.environ.get("DSV41_OPT_W8A8_NZ") == "1"
++_W8NZ_INSTALLED = False
++_W8NZ_BROKEN = False
++_W8NZ_NOTES: set = set()
++_W8NZ_PENDING: set = set()
++_W8NZ_FMT_OK: dict = {}
++_W8NZ_SPECS = {
++    (5120, 1280): ("wq_a", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_WQA_MAX_M", "48")), "bf16"),
++    (5120, 512):  ("wkv", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_WKV_MAX_M", "16")), "bf16"),
++    (5120, 576):  ("shared_gate_up", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_SGU_MAX_M", "48")), "i32"),
++    (288, 5120):  ("shared_down", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_SD_MAX_M", "192")), "bf16"),
++    (1280, 4096): ("indexer_wq_b", int(_ep20_os.environ.get("DSV41_OPT_W8NZ_IQB_MAX_M", "48")), "bf16"),
++}
++_W8NZ_GLOBAL_MAX_M = max(v[1] for v in _W8NZ_SPECS.values())
++
++
++def _w8nz_note(key: str) -> None:
++    if key in _W8NZ_NOTES:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            _W8NZ_PENDING.add(key)
++            return
++    except Exception:  # noqa: BLE001
++        pass
++    _W8NZ_NOTES.add(key)
++    try:
++        with open(_ep20_os.environ.get("DSV41_OPT_MARKERS_LOG", "/tmp/dsv41_opt_markers.log"), "a", encoding="utf-8") as f:
++            f.write(f"{key}\n")
++    except Exception:  # noqa: BLE001
++        pass
++
++
++def _w8nz_flush() -> None:
++    if not _W8NZ_PENDING:
++        return
++    try:
++        if torch.npu.is_current_stream_capturing():
++            return
++    except Exception:  # noqa: BLE001
++        return
++    items = list(_W8NZ_PENDING)
++    _W8NZ_PENDING.clear()
++    for k in items:
++        _w8nz_note(k)
++
++
++def _w8nz_install() -> None:
++    global _W8NZ_INSTALLED, _W8NZ_BROKEN
++    if not _W8NZ_ENABLED or _W8NZ_INSTALLED:
++        return
++    _W8NZ_INSTALLED = True
++    cands = []
++    env_so = _ep20_os.environ.get("DSV41_OPT_W8A8_NZ_SO")
++    if env_so:
++        cands.append(env_so)
++    cands.append("/workspace/a2_decode_kernels/w8a8_nz/lx_w8a8_nz.so")
++    cands.append("/workspace/w8a8_nz_build/lx_w8a8_nz.so")
++    loaded = False
++    for so in cands:
++        if _ep20_os.path.isfile(so):
++            try:
++                torch.ops.load_library(so)
++                loaded = True
++                break
++            except Exception as exc:  # noqa: BLE001
++                _w8nz_note(f"w8a8_nz_fallback:load:{type(exc).__name__}")
++    if not loaded:
++        _W8NZ_BROKEN = True
++        _w8nz_note("w8a8_nz_fallback:no_so")
++        return
++    ops = torch.ops.lxr_w8a8_nz
++    orig_qmm = torch_npu.npu_quant_matmul
++    _w8nz_note("w8a8_nz_lib_loaded")
++
++    from vllm.utils.torch_utils import direct_register_custom_op as _w8nz_reg
++
++    def _w8nz_qmm_bf16_impl(
++        x1: torch.Tensor,
++        x2: torch.Tensor,
++        scale: torch.Tensor,
++        ps: torch.Tensor | None,
++        bias: torch.Tensor | None,
++    ) -> torch.Tensor:
++        _w8nz_flush()
++        try:
++            key = (int(x1.shape[1]), int(x2.shape[1]))
++            spec = _W8NZ_SPECS.get(key)
++            if spec is not None:
++                tag, max_m, mode = spec
++                m = int(x1.shape[0])
++                if mode == "bf16" and 1 <= m <= max_m and x1.is_contiguous():
++                    ptr2 = x2.data_ptr()
++                    is_nz = _W8NZ_FMT_OK.get(ptr2)
++                    if is_nz is None:
++                        is_nz = (torch_npu.get_npu_format(x2) == 29)
++                        _W8NZ_FMT_OK[ptr2] = is_nz
++                    if is_nz:
++                        ws_ = scale.flatten() if scale.ndim > 1 else scale
++                        ps_ = ps.view(-1) if (ps is not None and ps.ndim > 1) else ps
++                        if (
++                            ws_.is_contiguous()
++                            and ws_.dtype in (torch.bfloat16, torch.float32)
++                            and (ps_ is None or (ps_.dtype == torch.float32 and ps_.numel() == m and ps_.is_contiguous()))
++                            and (bias is None or (bias.dtype == torch.bfloat16 and bias.is_contiguous()))
++                        ):
++                            _w8nz_note(f"w8a8_nz_applied:{tag}:M={m}")
++                            return ops.run_bf16(x1, x2, ws_, ps_, bias)
++        except Exception as exc:  # noqa: BLE001
++            _w8nz_note(f"w8a8_nz_err:{type(exc).__name__}")
++        return orig_qmm(x1, x2, scale, pertoken_scale=ps, bias=bias, output_dtype=torch.bfloat16)
++
++    def _w8nz_qmm_bf16_fake(
++        x1: torch.Tensor,
++        x2: torch.Tensor,
++        scale: torch.Tensor,
++        ps: torch.Tensor | None,
++        bias: torch.Tensor | None,
++    ) -> torch.Tensor:
++        return torch.empty((x1.shape[0], x2.shape[1]), dtype=torch.bfloat16, device=x1.device)
++
++    _w8nz_reg(
++        op_name="dsv41_w8a8_nz_qmm_bf16",
++        op_func=_w8nz_qmm_bf16_impl,
++        mutates_args=[],
++        fake_impl=_w8nz_qmm_bf16_fake,
++        dispatch_key="PrivateUse1",
++    )
++
++    def _w8nz_qmm_i32_impl(
++        x1: torch.Tensor,
++        x2: torch.Tensor,
++        scale: torch.Tensor,
++    ) -> torch.Tensor:
++        _w8nz_flush()
++        try:
++            key = (int(x1.shape[1]), int(x2.shape[1]))
++            spec = _W8NZ_SPECS.get(key)
++            if spec is not None:
++                tag, max_m, mode = spec
++                m = int(x1.shape[0])
++                if mode == "i32" and 1 <= m <= max_m and x1.is_contiguous():
++                    ptr2 = x2.data_ptr()
++                    is_nz = _W8NZ_FMT_OK.get(ptr2)
++                    if is_nz is None:
++                        is_nz = (torch_npu.get_npu_format(x2) == 29)
++                        _W8NZ_FMT_OK[ptr2] = is_nz
++                    if is_nz:
++                        _w8nz_note(f"w8a8_nz_applied:{tag}:M={m}")
++                        return ops.run_i32(x1, x2)
++        except Exception as exc:  # noqa: BLE001
++            _w8nz_note(f"w8a8_nz_err:{type(exc).__name__}")
++        return orig_qmm(x1, x2, scale, output_dtype=torch.int32)
++
++    def _w8nz_qmm_i32_fake(
++        x1: torch.Tensor,
++        x2: torch.Tensor,
++        scale: torch.Tensor,
++    ) -> torch.Tensor:
++        return torch.empty((x1.shape[0], x2.shape[1]), dtype=torch.int32, device=x1.device)
++
++    _w8nz_reg(
++        op_name="dsv41_w8a8_nz_qmm_i32",
++        op_func=_w8nz_qmm_i32_impl,
++        mutates_args=[],
++        fake_impl=_w8nz_qmm_i32_fake,
++        dispatch_key="PrivateUse1",
++    )
++
++    def _patched_qmm(x1, x2, scale, *args, **kwargs):
++        if (
++            not _W8NZ_BROKEN
++            and not args
++            and x1.ndim == 2
++            and x2.ndim == 2
++            and x1.dtype == torch.int8
++            and x2.dtype == torch.int8
++        ):
++            for bad in ("offset", "scale_dtype", "pertoken_scale_dtype", "group_sizes", "x1_scale", "x2_scale"):
++                if kwargs.get(bad) is not None:
++                    return orig_qmm(x1, x2, scale, *args, **kwargs)
++            out_dt = kwargs.get("output_dtype", None)
++            key = (x1.shape[1], x2.shape[1])
++            spec = _W8NZ_SPECS.get(key)
++            if spec is not None:
++                if spec[2] == "bf16" and out_dt == torch.bfloat16:
++                    return torch.ops.vllm.dsv41_w8a8_nz_qmm_bf16(
++                        x1, x2, scale, kwargs.get("pertoken_scale", None), kwargs.get("bias", None)
++                    )
++                if spec[2] == "i32" and out_dt == torch.int32 and kwargs.get("pertoken_scale") is None and kwargs.get("bias") is None:
++                    return torch.ops.vllm.dsv41_w8a8_nz_qmm_i32(x1, x2, scale)
++        return orig_qmm(x1, x2, scale, *args, **kwargs)
++
++    torch_npu.npu_quant_matmul = _patched_qmm
++    _w8nz_note("w8a8_nz_installed")
++
++    if _ep20_os.environ.get("DSV41_OPT_MHC_FUSE_DQ", "0") == "1":
++        orig_dq = torch_npu.npu_dynamic_quant
++
++        def _patched_dq(x, *args, **kwargs):
++            entry = getattr(torch_npu, "_lxr_mhc_dq_cache", None)
++            if (entry is not None and not args
++                    and kwargs.get("smooth_scales") is None
++                    and kwargs.get("group_index") is None
++                    and kwargs.get("dst_type", torch.int8) in (None, torch.int8)
++                    and x.dtype == torch.bfloat16
++                    and x.data_ptr() == entry[0] and tuple(x.shape) == entry[1]):
++                _w8nz_note(f"mhc_dq_fused_hit:M={entry[1][0]}")
++                return entry[2], entry[3]
++            return orig_dq(x, *args, **kwargs)
++
++        torch_npu.npu_dynamic_quant = _patched_dq
++        _w8nz_note("mhc_dq_hook_installed")
++
++
++if _W8NZ_ENABLED:
++    try:
++        _w8nz_install()
++    except Exception as _w8exc:  # noqa: BLE001
++        _W8NZ_BROKEN = True
++        _w8nz_note(f"w8a8_nz_fallback:init:{type(_w8exc).__name__}")

@@ -11,7 +11,7 @@
 补丁清单按硬件分层维护，共用 `patches/` 目录：
 
 - `series.conf`：Ascend A2（910B3）默认完整清单。
-- `series.a3.conf`：Ascend A3（910C / `9362`）通用安全子集（排除 `0006`/`0009`/`0017`/`0018`/`0019`/`1001`，含 `0023`；配套建树脚本 `scripts/prepare-a3-tree.sh` 与 1P1D 部署/实测记录 `docs/A3.md`）。
+- `series.a3.conf`：Ascend A3（910C / `9362`）1P1D 验证清单（含 `0018`/`0023`/`0024`/`0025` 与 `vllm-fast-greedy-argmax.patch`；配套建树脚本 `scripts/prepare-a3-tree.sh`、一键起服 `start-pd-a3.sh` + `pd/cluster.a3.env.example` 与 1P1D 实测记录 `docs/A3.md`）。
 
 | Patch | 分类 | 关联 PR/Issue | 同步状态 | 备注 |
 | --- | --- | --- | --- | --- |
@@ -36,7 +36,10 @@
 | `patches/0021-v41-int8-long-kv-multiconnector.patch` | `L2 upstreamable` | 关联 `#23515` | `local-v0.35` | 在 `0020` 基础上放行全部子连接器均为 `AscendStoreConnector`/`MooncakeConnectorV2` 的 `MultiConnector` 与 `int8_swa_bf16` 共存（A2/A3 通用） |
 | `patches/0022-v41-wo-a-3d-nz-storage.patch` | `L2 upstreamable` | — | `local-v0.35` | 修复上游 `v0.35.0rc1` `ops/linear.py` 在 `weight_nz_mode=2` 下 3D `wo_a` 沿用旧 2D `NPUStorageDesc` 导致 `aclnnTransposeBatchMatMulWeightNz` 报 4D NZ 存储维度错误（改用 `layer.weight.data = weight`） |
 | `patches/0023-v41-a3-triton-decode-opts.patch` | `L2 upstreamable` | — | `local-v0.35` | A3（910C）Decode 融合 Triton 优化包（仅入 `series.a3.conf`，9 文件 `+447/-37`）：(1) 单核融合 `kv_norm + partial RoPE + SWA write`（`dsv41_swa_cache.py`，`M<=96` rowwise / `M<=192` persistent）；(2) DSpark 贪心采样 BF16 NaN 融合清理（`dspark_nan_to_neginf.py`，`M<=32`）；(3) 融合 RoPE `cos/sin` 查表（`dsv41_rope_gather.py`，`M<=192`）；(4) 融合 C2 cache 长度与残差（`dsv41_cache_lengths.py`）；(5) 双层共享 Engram 历史哈希（`engram_hash.py` + `hash_state.py`，`M<=96`） |
+| `patches/0024-v41-a3-async-device-metadata.patch` | `L2 upstreamable` | — | `local-v0.35` | **仅入 `series.a3.conf`**：A3 `FULL_DECODE_ONLY` 图外异步 `TargetDeviceMetadata(capture_producers=False)` + `torch.npu.ExternalEvent`（适配 `v0.35` `device_metadata.py`/`aclgraph_utils.py`/`model_runner.py`，受 `VLLM_ASCEND_V41_A3_ASYNC_METADATA=1` 门控，默认 0） |
+| `patches/0025-v41-a3-ascendc-decode-kernels.patch` | `L3 local-only` | — | `local-v0.35` | **仅入 `series.a3.conf`**：面向 A3 `9362`（`20-AIC / 40-AIV, dav-2201`）的 Dynamo `fullgraph=True` 叶子 `direct_register_custom_op` 封装版 AscendC Decode 内核钩子（`mhc_a3` BF16-Gate `forward_gate`、`qb8`、`lx_w8a8_nz:shared_down/indexer_wq_b`），含 `fused_moe.py` `_has_precomputed_router_logits()` 兼容 `v0.35` `is_internal_router=True` 消除 43 次 `MatMulV3` 路由计算（受 `DSV41_OPT_*` 门控，默认 0） |
 | `patches/1001-mm-encoder-data-parallel.patch` | `L3 local-only` | — | `rebased-v0.35` | 多模态 encoder 数据并行开关 |
+| `vllm-fast-greedy-argmax.patch` | `L2 upstreamable` | — | `local-v0.35` | 仅在 `VLLM_ASCEND_V41_FAST_GREEDY_ARGMAX=1` 时跳过 `greedy_argmax` 对 129K 词表的 `isnan` 扫描，直接 `logits.argmax(dim=-1)` |
 | `vllm-ttft-cpu-opt.patch` | `L2 upstreamable` | `vllm#75774` (OPEN) | `slimmed-v0.35` | `detokenizer.py` hunk 随上游 `#67153` 退休；保留 `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
 | `vllm.patch` | `L3 local-only` | — | `rebased-v0.35` | `deepseek_v41_encoding.py` 控制 token 零宽空格逃逸与空 developer content 保护 |
 

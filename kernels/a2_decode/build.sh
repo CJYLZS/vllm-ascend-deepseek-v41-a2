@@ -26,7 +26,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-/workspace/a2_decode_kernels_out}"
 ARCH="${A2_ARCH:-dav-2201}"
 ONLY="${A2_ONLY:-all}"
-mkdir -p "$OUT/mhc_a2" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz" "$OUT/rope_scatter_a2"
+mkdir -p "$OUT/mhc_a2" "$OUT/mhc_a3" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz" "$OUT/rope_scatter_a2"
 
 WORK="$(mktemp -d /tmp/a2_decode_build.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -149,15 +149,39 @@ build_rope_scatter() {
   echo "[build] OK rope_scatter_a2 -> $o/lx_rope_scatter.so"
 }
 
-case "$ONLY" in
-  all)     build_mhc; build_ep20; build_qb8; build_w8a8_nz; build_rope_scatter ;;
-  mhc)     build_mhc ;;
-  ep20)    build_ep20 ;;
-  qb8)     build_qb8 ;;
-  w8a8_nz) build_w8a8_nz ;;
-  rope_scatter) build_rope_scatter ;;
-  *) echo "FATAL: A2_ONLY=$ONLY (应为 all|mhc|ep20|qb8|w8a8_nz|rope_scatter)" >&2; exit 2 ;;
-esac
+build_mhc_a3() {
+  local m="$SRC/mhc_a3" o="$OUT/mhc_a3" gen="$WORK/mhc_a3_gen"
+  local hc="${HC:-/vllm-workspace/vllm-ascend/csrc/moe/hc_pre/op_kernel}"
+  if [ ! -f "$hc/hc_pre_cube_compute.h" ]; then
+    echo "ERROR: hc_pre_cube_compute.h not found at $hc" >&2
+    echo "       mount the vllm-ascend tree at /vllm-workspace/vllm-ascend or set HC=<dir>" >&2
+    exit 1
+  fi
+  mkdir -p "$gen"
+  python3 -B "$m/prepare.py" "$m/mhc910.asc" "$gen"
+  echo "[build] bisheng mhc_a3 kernel (dav-2201, BF16-Gate normalize<false>, TILE_M=64, LARGE_TILE_M=160, HC=$hc)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 -shared -DMHC_TILE_M=64 -DMHC_LARGE_TILE_M=160 \
+    -I"$gen" -I"$m" -I"$hc" "$m/kernel.asc" \
+    -o "$o/libmhc_a3_kernel.so" -L"$ASCEND_HOME_PATH/lib64" -lascendcl -lruntime
+  g++ -fPIC -O2 -std=c++20 -DMHC_TILE_M=64 -DMHC_LARGE_TILE_M=160 -c "$m/binding.cpp" -o "$WORK/mhc_a3_binding.o" "${HOST_INC[@]}"
+  g++ -shared -o "$o/mhc_a3.so" "$WORK/mhc_a3_binding.o" -L"$o" -lmhc_a3_kernel \
+    "${HOST_LIB[@]}" -Wl,-rpath,'$ORIGIN'
+  echo "[build] OK mhc_a3 -> $o/mhc_a3.so"
+}
+
+IFS=',' read -r -a _TARGETS <<< "$ONLY"
+for _t in "${_TARGETS[@]}"; do
+  case "$_t" in
+    all)          build_mhc; build_ep20; build_qb8; build_w8a8_nz; build_rope_scatter ;;
+    mhc)          build_mhc ;;
+    mhc_a3)       build_mhc_a3 ;;
+    ep20)         build_ep20 ;;
+    qb8)          build_qb8 ;;
+    w8a8_nz)      build_w8a8_nz ;;
+    rope_scatter) build_rope_scatter ;;
+    *) echo "FATAL: A2_ONLY=$ONLY (未知目标 $_t；应为 all|mhc|mhc_a3|ep20|qb8|w8a8_nz|rope_scatter 或逗号组合)" >&2; exit 2 ;;
+  esac
+done
 
 echo "[build] ALL OK (only=$ONLY arch=$ARCH)"
 ls -la "$OUT"/*/*.so

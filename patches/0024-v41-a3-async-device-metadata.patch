@@ -1,0 +1,179 @@
+diff --git a/vllm_ascend/worker/device_metadata.py b/vllm_ascend/worker/device_metadata.py
+index a1c4e8561..f24316cd7 100644
+--- a/vllm_ascend/worker/device_metadata.py
++++ b/vllm_ascend/worker/device_metadata.py
+@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
+ from contextvars import ContextVar
+ from dataclasses import dataclass
+ from enum import IntEnum
+-from typing import Protocol, runtime_checkable
++from typing import Any, Protocol, runtime_checkable
+ 
+ import torch
+ from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
+@@ -163,7 +163,7 @@ class DeviceMetadataExecutor:
+     def release(self) -> None:
+         if not self._submission_in_flight:
+             raise RuntimeError("No device metadata submission is in flight")
+-        if not self.capture_producers:
++        if not self.capture_producers and not torch.npu.is_current_stream_capturing():
+             self._buffer_reusable.record(torch.npu.current_stream())
+             self._has_reuse_fence = True
+         # Captured producers are joined before release. The next input-ready
+@@ -178,6 +178,12 @@ class DeviceMetadataExecutor:
+         self._batch_descriptor = None
+         self._waited_stages.clear()
+ 
++    def reset_external_events(self) -> None:
++        main = torch.npu.current_stream()
++        main.wait_stream(self.stream)
++        for event in self._external_stage_ready.values():
++            event.reset(main)
++
+ 
+ def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
+     if not is_forward_context_available():
+@@ -204,21 +210,29 @@ class TargetDeviceMetadata:
+     Every producer is joined before the next async step may reuse its inputs.
+     """
+ 
+-    def __init__(self):
+-        self.executor = DeviceMetadataExecutor(capture_producers=True)
++    def __init__(self, *, capture_producers: bool = True):
++        self.capture_producers = capture_producers
++        self.executor = DeviceMetadataExecutor(capture_producers=capture_producers)
+         self._tasks: tuple[DeviceMetadataTask, ...] = ()
+         self._failed = False
+ 
+     def run_build(self, build_fn, **kwargs):
+-        full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
+-        with self.build(kwargs["attn_groups"], full_graph):
++        for_capture = bool(kwargs.get("for_cudagraph_capture", False))
++        full_graph = bool(kwargs.get("full_graph_mode", False) or for_capture)
++        batch_descriptor = kwargs.get("num_tokens") if (for_capture and not self.capture_producers) else None
++        with self.build(
++            kwargs["attn_groups"],
++            full_graph,
++            for_capture=for_capture,
++            batch_descriptor=batch_descriptor,
++        ):
+             metadata = build_fn(**kwargs)
+             for resource in metadata.values():
+                 resource.device_metadata_executor = self.executor
+             return metadata
+ 
+     @contextmanager
+-    def build(self, attn_groups, full_graph: bool):
++    def build(self, attn_groups, full_graph: bool, *, for_capture: bool = False, batch_descriptor: Any = None):
+         from vllm.v1.worker.utils import groups_with_metadata_builders
+ 
+         if self._failed:
+@@ -234,7 +248,7 @@ class TargetDeviceMetadata:
+         }
+         with ExitStack() as stack:
+             for provider in providers.values():
+-                stack.enter_context(provider.defer_device_metadata(in_graph=full_graph))
++                stack.enter_context(provider.defer_device_metadata(in_graph=(full_graph and self.capture_producers)))
+             try:
+                 yield
+             except BaseException:
+@@ -244,15 +258,28 @@ class TargetDeviceMetadata:
+             self._tasks = tuple(
+                 task for provider in providers.values() for task in provider.take_device_metadata_tasks()
+             )
+-        if not full_graph:
++        if not self.capture_producers:
++            if for_capture:
++                self.begin_forward(batch_descriptor=batch_descriptor)
++            elif not full_graph:
++                self.begin_forward(batch_descriptor=None)
++        elif not full_graph:
+             self.begin_forward()
+ 
+-    def begin_forward(self):
++    def submit_for_replay(self, batch_descriptor: Any) -> None:
++        if not self.capture_producers and self._tasks and not self.executor.submission_in_flight:
++            self.begin_forward(batch_descriptor=batch_descriptor)
++
++    def reset_after_capture(self) -> None:
++        if not self.capture_producers:
++            self.executor.reset_external_events()
++
++    def begin_forward(self, batch_descriptor: Any = None):
+         """Called inside target graph warmup/capture, or after eager prepare."""
+         if not self._tasks or self.executor.submission_in_flight:
+             return
+         try:
+-            self.executor.submit(self._tasks)
++            self.executor.submit(self._tasks, batch_descriptor=batch_descriptor)
+         except BaseException:
+             self._failed = True
+             if self.executor.submission_in_flight:
+@@ -271,10 +298,11 @@ class TargetDeviceMetadata:
+         self._tasks = ()
+ 
+     def finish_replay(self):
+-        # Producers, waits and joins are all graph nodes. Runtime preparation
+-        # only refreshed their persistent inputs; do not re-submit on the host.
+-        if self.executor.submission_in_flight:
+-            raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
++        if self.capture_producers:
++            if self.executor.submission_in_flight:
++                raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
++        elif self.executor.submission_in_flight:
++            self.executor.release()
+         self._tasks = ()
+ 
+     def reset_after_recovery(self) -> None:
+diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/aclgraph_utils.py
+index 11bcc390e..02f45d0a5 100644
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -131,6 +131,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
+         attn_metadata = self.model_runner.model_state.attn_metadata
+         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+         try:
++            if metadata is not None:
++                metadata.submit_for_replay(desc.num_tokens)
+             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
+             has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
+             if prepare_engram is not None and has_pending_engram:
+@@ -210,6 +212,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
+             # Input preparation can fail before ModelWithContext.forward runs.
+             if metadata is not None:
+                 metadata.finish()
++                metadata.reset_after_capture()
+ 
+ 
+ class ModelWithContext(nn.Module):
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index 3075de450..1dd23922e 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -637,8 +637,12 @@ class NPUModelRunner(GPUModelRunner):
+         prepare_v41_source_rope(self)
+         # Recreate along with KV initialization: profiling capture owns a
+         # throwaway model state and must not leak event/buffer bindings.
++        import os as _os_r2
++        _a3_async_meta = _os_r2.environ.get("VLLM_ASCEND_V41_A3_ASYNC_METADATA", "0").strip().lower() in (
++            "1", "true", "yes"
++        )
+         self.model_state.device_metadata = (
+-            TargetDeviceMetadata()
++            TargetDeviceMetadata(capture_producers=True)
+             if uses_a5_packed_cache()
+             and (
+                 self.model_config.architecture == "DeepseekV41ForCausalLM"
+@@ -648,7 +652,11 @@ class NPUModelRunner(GPUModelRunner):
+                     and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+                 )
+             )
+-            else None
++            else (
++                TargetDeviceMetadata(capture_producers=False)
++                if _a3_async_meta and self.model_config.architecture == "DeepseekV41ForCausalLM"
++                else None
++            )
+         )
+ 
+         # Register the exact bound state-copy layouts; kernel_warmup owns
