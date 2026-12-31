@@ -26,7 +26,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${1:-/workspace/a2_decode_kernels_out}"
 ARCH="${A2_ARCH:-dav-2201}"
 ONLY="${A2_ONLY:-all}"
-mkdir -p "$OUT/mhc_a2" "$OUT/mhc_a3" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz" "$OUT/rope_scatter_a2"
+mkdir -p "$OUT/mhc_a2" "$OUT/mhc_a3" "$OUT/moe_w4a8_a3" "$OUT/ep8_a2" "$OUT/qkv_a2" "$OUT/w8a8_nz" "$OUT/rope_scatter_a2"
 
 WORK="$(mktemp -d /tmp/a2_decode_build.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -169,17 +169,40 @@ build_mhc_a3() {
   echo "[build] OK mhc_a3 -> $o/mhc_a3.so"
 }
 
+build_moe_w4a8_a3() {
+  local m="$SRC/moe_w4a8_a3" o="$OUT/moe_w4a8_a3"
+  local abi
+  abi="$(python3 -B -c 'import torch; print(int(torch.compiled_with_cxx11_abi()))')"
+  echo "[build] bisheng moe_w4a8_a3 kernel (dav-2201, 20-AIC/40-AIV W4A8 MoE streaming INT4 NZ)"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 \
+    -I"$m" -I"$ASC_INC" -I"$ASC_INC/adv_api" -I"$ASCEND_HOME_PATH/include" \
+    -c "$m/moe_stream_cube.asc" -o "$WORK/moe_stream_cube.o"
+  bisheng -x asc --npu-arch="$ARCH" -O3 -fPIC -std=c++17 \
+    -I"$m" -I"$ASC_INC" -I"$ASC_INC/adv_api" -I"$ASCEND_HOME_PATH/include" \
+    -c "$m/moe_ep_vector.asc" -o "$WORK/moe_ep_vector.o"
+  g++ -fPIC -O2 -std=c++17 -D_GLIBCXX_USE_CXX11_ABI="$abi" \
+    -c "$m/binding.cpp" -o "$WORK/moe_w4a8_a3_binding.o" "${HOST_INC[@]}"
+  g++ -shared -Wl,-z,defs \
+    "$WORK/moe_stream_cube.o" "$WORK/moe_ep_vector.o" "$WORK/moe_w4a8_a3_binding.o" \
+    "${HOST_LIB[@]}" -L"$ASCEND_HOME_PATH/aarch64-linux/lib64" \
+    -lascendc_runtime -lruntime -lprofapi -lmmpa -lunified_dlog -lc_sec -ldl \
+    -Wl,-rpath,"$TORCH/lib:$NPU/lib:$ASCEND_HOME_PATH/lib64:$ASCEND_HOME_PATH/aarch64-linux/lib64" \
+    -o "$o/liblx_moe_w4a8_a3.so"
+  echo "[build] OK moe_w4a8_a3 -> $o/liblx_moe_w4a8_a3.so"
+}
+
 IFS=',' read -r -a _TARGETS <<< "$ONLY"
 for _t in "${_TARGETS[@]}"; do
   case "$_t" in
     all)          build_mhc; build_ep20; build_qb8; build_w8a8_nz; build_rope_scatter ;;
     mhc)          build_mhc ;;
     mhc_a3)       build_mhc_a3 ;;
+    moe_w4a8_a3)  build_moe_w4a8_a3 ;;
     ep20)         build_ep20 ;;
     qb8)          build_qb8 ;;
     w8a8_nz)      build_w8a8_nz ;;
     rope_scatter) build_rope_scatter ;;
-    *) echo "FATAL: A2_ONLY=$ONLY (未知目标 $_t；应为 all|mhc|mhc_a3|ep20|qb8|w8a8_nz|rope_scatter 或逗号组合)" >&2; exit 2 ;;
+    *) echo "FATAL: A2_ONLY=$ONLY (未知目标 $_t；应为 all|mhc|mhc_a3|moe_w4a8_a3|ep20|qb8|w8a8_nz|rope_scatter 或逗号组合)" >&2; exit 2 ;;
   esac
 done
 

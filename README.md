@@ -14,7 +14,7 @@
 |---|---|---|---|---|
 | **Ascend A2（910B3）单机 8 卡** | **单机 TP8/EP8 混跑** | `start-server.sh` | KV 容量 **`6.42M tokens`（`12.25× @ 512K`）**；`8K / 128K / 256K` 单流 ITL **`20.20 / 19.82 / 19.74 ms`**，`C=16` **`38.23 / 41.74 / 44.54 ms`**；`GSM8K 98%`、`Multi-Needle 15/15` | [docs/a2-tp8.md](docs/a2-tp8.md) |
 | **Ascend A2（910B4）4 机 32 卡** | **4 机 `2P2D` PD 分离** | `start-pd.sh` + `pd/cluster.env.example` | **`256K C=32` ITL `40.96 ms`（较单机 `-37.0%`）**，`A=3/4/5` 聚合 **`2344 / 3125 / 3906 tok/s`**；冷 Prefill 聚合 **`27.7K tok/s`**（`109K c=4`）；跨机 RoCE KV `p50=2.90 ms`；压测后余 **`~4.7 / ~3.4 GiB`** HBM | [docs/a2-pd-2p2d.md](docs/a2-pd-2p2d.md) |
-| **Ascend A3（910C）2 机 32 芯** | **2 机 `1P1D` PD 分离** | `start-pd-a3.sh` + `pd/cluster.a3.env.example` | `1M` 上下文启动；`8K / 128K / 256K` 单流 ITL **`22.82 / 23.29 / 23.78 ms`**，`8K C=32` **`41.36 ms`**（`A=3/4/5` 聚合 **`2321 / 3095 / 3868 tok/s`**）；1P 冷 Prefill 聚合 **`68.1K tok/s`**（`27K c=8`）；`GSM8K 98%`、`NIAH 4/4` | [docs/A3.md](docs/A3.md) |
+| **Ascend A3（910C）2 机 32 芯** | **2 机 `1P1D` PD 分离** | `start-pd-a3.sh` + `pd/cluster.a3.env.example` | `1M` 上下文启动；`8K / 128K` 单流 ITL **`21.51 / 21.96 ms`**，`8K C=4/8/32` **`24.35 / 27.77 / 41.18 ms`**（`A=3/4/5` 聚合 **`2331 / 3108 / 3885 tok/s`**）；1P 冷 Prefill 聚合 **`68.1K tok/s`**（`27K c=8`）；`GSM8K 98%`、`NIAH 4/4` | [docs/A3.md](docs/A3.md) |
 
 ---
 
@@ -63,7 +63,7 @@ bash reassemble_engram_weights.sh   # 需额外 ~184 GiB；--check-only 仅校�
 | `0016`–`0018` | Triton 融合 partial-RoPE + SWA scatter、5 套 A2 AscendC Decode 内核（`kernels/a2_decode/`）、QLI V2 A2 算子优化 |
 | `0019` | A2 图外异步 `TargetDeviceMetadata`（`ExternalEvent`）+ `replay_start` 跨组 SMLA 元数据去重（含静态核冷编兼容修复） |
 | `0020`–`0022` | 放行 `int8_swa_bf16` 与 `MooncakeConnectorV2` / `MultiConnector` 共存、`wo_a` 3D `FRACTAL_NZ` storage 修复 |
-| `0023`–`0025` | **仅入 `series.a3.conf`**：A3（910C）Triton Decode 融合包（`0023`）、`FULL_DECODE_ONLY` 异步元数据（`0024`）、A3 AscendC Decode 内核含 `mhc_a3` BF16-Gate 融合（`0025`） |
+| `0023`–`0026` | **仅入 `series.a3.conf`**：A3（910C）Triton Decode 融合包（`0023`）、`FULL_DECODE_ONLY` 异步元数据（`0024`）、A3 AscendC Decode 内核含 `mhc_a3` V8 BF16-Gate 融合（`0025`）、SMLA Replay 去重与 `moe_w4a8_a3` 20-AIC/40-AIV W4A8 MoE 流式 INT4 NZ 内核（`0026`） |
 | `1001` / `vllm*` | 视觉编码器 TP 数据并行（`1001`）、TTFT CPU 快路径（`vllm-ttft-cpu-opt.patch`）、控制 token 保护（`vllm.patch`）、贪心采样快路径（`vllm-fast-greedy-argmax.patch`） |
 
 ---

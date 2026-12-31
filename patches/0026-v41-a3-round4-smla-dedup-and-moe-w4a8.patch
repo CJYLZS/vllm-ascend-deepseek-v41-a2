@@ -1,0 +1,252 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index 111111111..222222222 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -97,6 +97,7 @@
+ import os
+ 
+ _V41_TRITON_ROPE_SCATTER = os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_SCATTER", "1") != "0"
++_V41_REPLAY_SMLA_DEDUP = os.environ.get("DSV41_OPT_REPLAY_SMLA_DEDUP", "0") == "1"
+ try:
+     _V41_TRITON_ROPE_MAX_M = int(os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_MAX_M", "32"))
+ except Exception:  # noqa: BLE001
+@@ -2025,6 +2026,7 @@
+             or (
+                 getattr(common, "replay_start", None) is not None
+                 and not self._uses_a5_packed_cache
++                and not _V41_REPLAY_SMLA_DEDUP
+             )
+             or kwargs.get("replay_start") is not None
+             or kwargs.get("ori_sparse_indices") is not None
+@@ -2421,7 +2423,7 @@
+                 replay_masks[replay_key] = (replay_visible_lens, common.query_start_loc, req.seq_lens, replay_start)
+             else:
+                 replay_visible_lens = cached_replay[0]
+-            if self._uses_a5_packed_cache and self.common_v41_smla_metadata is self.common_v41_batch_metadata:
++            if (self._uses_a5_packed_cache or _V41_REPLAY_SMLA_DEDUP) and self.common_v41_smla_metadata is self.common_v41_batch_metadata:
+                 # Isolate different replay contracts independently of the
+                 # planner's own cache keys (row-only or per-ratio FD plans).
+                 replay_plans = self.common_v41_batch_metadata.setdefault("replay_smla_plans", {})
+diff --git a/vllm_ascend/quantization/methods/w4a8/w4a8.py b/vllm_ascend/quantization/methods/w4a8/w4a8.py
+index 333333333..444444444 100644
+--- a/vllm_ascend/quantization/methods/w4a8/w4a8.py
++++ b/vllm_ascend/quantization/methods/w4a8/w4a8.py
+@@ -543,6 +543,19 @@
+             dispose_tensor(mlp_compute_input.hidden_states)
+             return hidden_states, out_scale
+ 
++        if _moe_w4a8_a3_eligible(self, mlp_compute_input):
++            gl_i64 = group_list if group_list.dtype == torch.int64 else group_list.to(torch.int64)
++            hidden_states, swiglu_out_scale = torch.ops.vllm.dsv41_moe_w4a8_a3_gmm1(
++                hidden_states,
++                pertoken_scale,
++                gl_i64,
++                w1[0],
++                w1_scale[0],
++                bias1[0],
++            )
++            dispose_tensor(mlp_compute_input.hidden_states)
++            return hidden_states, swiglu_out_scale
++
+         hidden_states, swiglu_out_scale = torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
+             x=hidden_states,
+             weight=w1,
+@@ -594,6 +607,16 @@
+         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
+         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
+         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
++        if _moe_w4a8_a3_eligible(self, mlp_compute_input):
++            gl_i64 = group_list if group_list.dtype == torch.int64 else group_list.to(torch.int64)
++            return torch.ops.vllm.dsv41_moe_w4a8_a3_gmm2(
++                hidden_states,
++                act_out_scale,
++                gl_i64,
++                w2[0],
++                w2_scale[0],
++                bias2[0],
++            )
+         return torch_npu.npu_grouped_matmul(
+             x=[hidden_states],
+             weight=w2,
+@@ -1238,3 +1261,180 @@
+     except Exception as _w8exc:  # noqa: BLE001
+         _W8NZ_BROKEN = True
+         _w8nz_note(f"w8a8_nz_fallback:init:{type(_w8exc).__name__}")
++
++
++# ---------------------------------------------------------------------------
++# A3 910C (9362, 20-AIC / 40-AIV) W4A8 MoE streaming INT4 NZ kernel
++# ---------------------------------------------------------------------------
++_MOE_W4A8_A3_ENABLED = _ep20_os.environ.get("DSV41_OPT_MOE_W4A8_A3", "0") == "1"
++_MOE_W4A8_A3_SO = _ep20_os.environ.get(
++    "DSV41_OPT_MOE_W4A8_A3_SO",
++    "/workspace/a2_decode_kernels/moe_w4a8_a3/liblx_moe_w4a8_a3.so",
++)
++_MOE_W4A8_A3_MAX_M = int(_ep20_os.environ.get("DSV41_OPT_MOE_W4A8_A3_MAX_M", "384"))
++_MOE_W4A8_A3_UP_TILE = int(_ep20_os.environ.get("DSV41_OPT_MOE_W4A8_A3_UP_TILE", "256"))
++_MOE_W4A8_A3_UP_SCHED = int(_ep20_os.environ.get("DSV41_OPT_MOE_W4A8_A3_UP_SCHED", "2"))
++_MOE_W4A8_A3_DOWN_TILE = int(_ep20_os.environ.get("DSV41_OPT_MOE_W4A8_A3_DOWN_TILE", "256"))
++_MOE_W4A8_A3_DOWN_SCHED = int(_ep20_os.environ.get("DSV41_OPT_MOE_W4A8_A3_DOWN_SCHED", "4"))
++_MOE_W4A8_A3_OK = False
++_MOE_W4A8_A3_WS_PREALLOC: set[int] = set()
++
++
++def _moe_w4a8_a3_eligible(method, mlp_compute_input: MoEMlpComputeInput) -> bool:
++    if not _MOE_W4A8_A3_OK:
++        return False
++    if method.use_expert_weight_list:
++        return False
++    if mlp_compute_input.activation != MoEActivation.SILU:
++        return False
++    if mlp_compute_input.swiglu_limit != 10.0:
++        return False
++    layer = mlp_compute_input.layer
++    if layer is None:
++        return False
++    w1 = getattr(layer, "w13_weight", None)
++    w2 = getattr(layer, "w2_weight", None)
++    b1 = getattr(layer, "w13_scale_bias", None)
++    b2 = getattr(layer, "w2_scale_bias", None)
++    if w1 is None or w2 is None or b1 is None or b2 is None:
++        return False
++    if w1.ndim != 3 or w2.ndim != 3:
++        return False
++    e = int(w1.shape[0])
++    if not (1 <= e <= 64 and int(w1.shape[1]) == 5120 and int(w1.shape[2]) == 576):
++        return False
++    if not (int(w2.shape[0]) == e and int(w2.shape[1]) == 2304 and int(w2.shape[2]) == 640):
++        return False
++    return True
++
++
++def _moe_w4a8_a3_install() -> None:
++    global _MOE_W4A8_A3_OK
++    if not _ep20_os.path.isfile(_MOE_W4A8_A3_SO):
++        _w8nz_note("moe_w4a8_a3_missing_so")
++        return
++    torch.ops.load_library(_MOE_W4A8_A3_SO)
++    from vllm.utils.torch_utils import direct_register_custom_op as _moe_reg
++
++    def _gmm1_impl(
++        q: torch.Tensor,
++        x_scale: torch.Tensor,
++        group_list: torch.Tensor,
++        w1: torch.Tensor,
++        w1_scale: torch.Tensor,
++        w1_bias: torch.Tensor,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        _w8nz_flush()
++        m = int(q.shape[0])
++        if 1 <= m <= _MOE_W4A8_A3_MAX_M and q.is_contiguous():
++            dev_idx = q.device.index
++            if dev_idx not in _MOE_W4A8_A3_WS_PREALLOC:
++                _MOE_W4A8_A3_WS_PREALLOC.add(dev_idx)
++                torch.ops.lx_moe_w4a8_a3.preallocate_workspace(dev_idx, max(_MOE_W4A8_A3_MAX_M, 1152))
++                _w8nz_note(f"moe_w4a8_a3_ws_prealloc:dev={dev_idx}:cap={max(_MOE_W4A8_A3_MAX_M, 1152)}")
++            _w8nz_note(f"moe_w4a8_a3_applied:M={m}:E={int(w1.shape[0])}")
++            return torch.ops.lx_moe_w4a8_a3.gmm1_act_quant(
++                q,
++                x_scale,
++                group_list,
++                w1,
++                w1_scale,
++                w1_bias,
++                _MOE_W4A8_A3_UP_TILE,
++                _MOE_W4A8_A3_UP_SCHED,
++            )
++        return torch.ops._C_ascend.grouped_matmul_swiglu_quant_v2(
++            x=q,
++            weight=[w1],
++            weight_scale=[w1_scale],
++            x_scale=x_scale,
++            group_list=group_list,
++            weight_assist_matrix=[w1_bias],
++            dequant_mode=0,
++            group_list_type=1,
++            swiglu_limit=10.0,
++        )
++
++    def _gmm1_fake(
++        q: torch.Tensor,
++        x_scale: torch.Tensor,
++        group_list: torch.Tensor,
++        w1: torch.Tensor,
++        w1_scale: torch.Tensor,
++        w1_bias: torch.Tensor,
++    ) -> tuple[torch.Tensor, torch.Tensor]:
++        return (
++            torch.empty((q.shape[0], w1.shape[2] * 4), dtype=torch.int8, device=q.device),
++            torch.empty((q.shape[0],), dtype=torch.float32, device=q.device),
++        )
++
++    _moe_reg(
++        op_name="dsv41_moe_w4a8_a3_gmm1",
++        op_func=_gmm1_impl,
++        mutates_args=[],
++        fake_impl=_gmm1_fake,
++        dispatch_key="PrivateUse1",
++    )
++
++    def _gmm2_impl(
++        mid_packed: torch.Tensor,
++        sm: torch.Tensor,
++        group_list: torch.Tensor,
++        w2: torch.Tensor,
++        w2_scale: torch.Tensor,
++        w2_bias: torch.Tensor,
++    ) -> torch.Tensor:
++        m = int(mid_packed.shape[0])
++        if 1 <= m <= _MOE_W4A8_A3_MAX_M and mid_packed.is_contiguous():
++            return torch.ops.lx_moe_w4a8_a3.gmm2(
++                mid_packed,
++                sm,
++                w2,
++                w2_scale,
++                w2_bias,
++                _MOE_W4A8_A3_DOWN_TILE,
++                _MOE_W4A8_A3_DOWN_SCHED,
++            )
++        return torch_npu.npu_grouped_matmul(
++            x=[mid_packed],
++            weight=[w2],
++            scale=[w2_scale],
++            bias=[w2_bias],
++            per_token_scale=[sm],
++            split_item=2,
++            group_list_type=1,
++            group_type=0,
++            group_list=group_list,
++            output_dtype=torch.bfloat16,
++        )[0]
++
++    def _gmm2_fake(
++        mid_packed: torch.Tensor,
++        sm: torch.Tensor,
++        group_list: torch.Tensor,
++        w2: torch.Tensor,
++        w2_scale: torch.Tensor,
++        w2_bias: torch.Tensor,
++    ) -> torch.Tensor:
++        return torch.empty((mid_packed.shape[0], w2.shape[2] * 8), dtype=torch.bfloat16, device=mid_packed.device)
++
++    _moe_reg(
++        op_name="dsv41_moe_w4a8_a3_gmm2",
++        op_func=_gmm2_impl,
++        mutates_args=[],
++        fake_impl=_gmm2_fake,
++        dispatch_key="PrivateUse1",
++    )
++
++    _MOE_W4A8_A3_OK = True
++    _w8nz_note(
++        f"moe_w4a8_a3_installed:up={_MOE_W4A8_A3_UP_TILE}:{_MOE_W4A8_A3_UP_SCHED}"
++        f":dn={_MOE_W4A8_A3_DOWN_TILE}:{_MOE_W4A8_A3_DOWN_SCHED}:max_m={_MOE_W4A8_A3_MAX_M}"
++    )
++
++
++if _MOE_W4A8_A3_ENABLED:
++    try:
++        _moe_w4a8_a3_install()
++    except Exception as _moe_exc:  # noqa: BLE001
++        _MOE_W4A8_A3_OK = False
++        _w8nz_note(f"moe_w4a8_a3_fallback:init:{type(_moe_exc).__name__}")

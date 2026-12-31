@@ -29,6 +29,14 @@ __aicore__ inline void prepare_gamma(GM_ADDR gamma) {
     fence<HardEvent::MTE2_V>();
     Cast(gf,gb,RoundMode::CAST_NONE,H);
 }
+__aicore__ inline void col_norm_fast(LocalTensor<float> mm, LocalTensor<float> aa, float eps) {
+    Add(aa[16],mm,mm[8],8);
+    Add(aa[24],mm[16],mm[24],8);
+    vbar();
+    Add(aa[16],aa[16],aa[24],8); vbar();
+    Adds(aa[16],aa[16],eps,8); vbar();
+    Div(mm,mm,aa[16],32,1,BinaryRepeatParams{1,1,0,8,8,0}); vbar();
+}
 __aicore__ inline void finish(GM_ADDR TMP,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE,
     GM_ADDR POST,GM_ADDR COMB,int n,float ne,float he,int iters,int id,bool split,bool specialize=false,bool prefetched=false) {
     int t=id%n, task=id/n;
@@ -50,10 +58,18 @@ __aicore__ inline void finish(GM_ADDR TMP,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE
     if(!prefetched) prepare_mixer(SCALE,BASE,task);
     fence<HardEvent::MTE2_V>();
     #pragma unroll
-    for(int i=1;i<20;++i) {
-        Add(z,z,z[i*32],32);
-        vbar();
-    }
+    for(int k=0;k<10;++k) Add(z[k*32],z[k*32],z[(k+10)*32],32);
+    vbar();
+    #pragma unroll
+    for(int k=0;k<5;++k) Add(z[k*32],z[k*32],z[(k+5)*32],32);
+    vbar();
+    Add(z[0],z[0],z[2*32],32);
+    Add(z[32],z[32],z[3*32],32);
+    vbar();
+    Add(z[0],z[0],z[4*32],32);
+    vbar();
+    Add(z[0],z[0],z[32],32);
+    vbar();
     Brcb(rm,z[24],1,{1,8});
     vbar();
     Muls(rm,rm[t*8],1.f/K,8); vbar();
@@ -71,17 +87,17 @@ __aicore__ inline void finish(GM_ADDR TMP,GM_ADDR SCALE,GM_ADDR BASE,GM_ADDR PRE
         Sub(m,m,a[32],32); vbar();
         Exp(m,m,32); vbar();
         row_norm<true>(m,a,he);
-        col_norm(m,a,he);
+        col_norm_fast(m,a,he);
         if(specialize && iters==20) {
             #pragma unroll 4
             for(int i=1;i<20;++i) {
                 row_norm<false>(m,a,he);
-                col_norm(m,a,he);
+                col_norm_fast(m,a,he);
             }
         } else {
             for(int i=1;i<iters;++i) {
                 row_norm<false>(m,a,he);
-                col_norm(m,a,he);
+                col_norm_fast(m,a,he);
             }
         }
         fence<HardEvent::V_MTE3>();

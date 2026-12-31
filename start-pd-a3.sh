@@ -95,14 +95,14 @@ case "$ACTION" in
   prepare)
     IMAGE="$IMAGE" SRC_DIR="$SRC_DIR" bash "$HERE/scripts/prepare-a3-tree.sh" "$@"
     if [ "$BUILD_KERNELS" = "1" ]; then
-      echo "[a3-pd] Building A3 Decode AscendC kernels (mhc_a3, qb8, w8a8_nz) -> $A3_KERNELS_DIR"
+      echo "[a3-pd] Building A3 Decode AscendC kernels (mhc_a3, moe_w4a8_a3, qb8, w8a8_nz) -> $A3_KERNELS_DIR"
       mkdir -p "$A3_KERNELS_DIR"
       BUILD_CMD=(
         docker run --rm --net=host
         -v "$SRC_DIR/vllm-ascend:/vllm-workspace/vllm-ascend:ro"
         -v "$HERE/kernels/a2_decode:/workspace/kernels_src:ro"
         -v "$A3_KERNELS_DIR:/workspace/kernels_out:rw"
-        -e "A2_ONLY=mhc_a3,qb8,w8a8_nz"
+        -e "A2_ONLY=mhc_a3,moe_w4a8_a3,qb8,w8a8_nz"
         "$IMAGE"
         bash /workspace/kernels_src/build.sh /workspace/kernels_out
       )
@@ -145,6 +145,7 @@ export DSV41_OPT_EP8_MOE=0
 export DSV41_OPT_MHC=0
 export DSV41_OPT_QB8=0
 export DSV41_OPT_W8A8_NZ=0
+export DSV41_OPT_MOE_W4A8_A3=0
 export DSV41_OPT_ROPE_SCATTER_A2=0
 export DSV41_OPT_MOE_INIT_REUSE_DQ=0
 
@@ -270,13 +271,14 @@ cd "$CACHE_DIR/static_kernel_work"
 export ASCEND_CUSTOM_OPP_PATH="$OPP_PATH"
 export MC_TRANSFER_TIMEOUT="$MC_TRANSFER_TIMEOUT"
 
-# A3 Decode 20-AIC/40-AIV AscendC kernels (Round-3 verified defaults)
+# A3 Decode 20-AIC/40-AIV AscendC kernels (Round-4b verified defaults)
 export DSV41_OPT_ASYNC_DEV_META=0
 export DSV41_OPT_EP8_MOE=0
 export DSV41_OPT_ROPE_SCATTER_A2=0
 export DSV41_OPT_MOE_INIT_REUSE_DQ=0
 
 export DSV41_OPT_MHC="${DSV41_OPT_MHC:-1}"
+export DSV41_OPT_REPLAY_SMLA_DEDUP="${DSV41_OPT_REPLAY_SMLA_DEDUP:-1}"
 export DSV41_OPT_MHC_MAX_M="${DSV41_OPT_MHC_MAX_M:-192}"
 export DSV41_OPT_MHC_CAPTURE_MAX_M="${DSV41_OPT_MHC_CAPTURE_MAX_M:-96}"
 export DSV41_OPT_MHC_FUSE_DQ=0
@@ -293,6 +295,14 @@ export DSV41_OPT_W8A8_NZ="${DSV41_OPT_W8A8_NZ:-1}"
 export DSV41_OPT_W8NZ_SD_MAX_M="${DSV41_OPT_W8NZ_SD_MAX_M:-192}"
 export DSV41_OPT_W8NZ_SGU_MAX_M="${DSV41_OPT_W8NZ_SGU_MAX_M:-0}"
 export DSV41_OPT_W8A8_NZ_SO="$A3_KERNELS_DIR/w8a8_nz/lx_w8a8_nz.so"
+
+export DSV41_OPT_MOE_W4A8_A3="${DSV41_OPT_MOE_W4A8_A3:-1}"
+export DSV41_OPT_MOE_W4A8_A3_SO="$A3_KERNELS_DIR/moe_w4a8_a3/liblx_moe_w4a8_a3.so"
+export DSV41_OPT_MOE_W4A8_A3_MAX_M="${DSV41_OPT_MOE_W4A8_A3_MAX_M:-384}"
+export DSV41_OPT_MOE_W4A8_A3_UP_TILE="${DSV41_OPT_MOE_W4A8_A3_UP_TILE:-256}"
+export DSV41_OPT_MOE_W4A8_A3_UP_SCHED="${DSV41_OPT_MOE_W4A8_A3_UP_SCHED:-2}"
+export DSV41_OPT_MOE_W4A8_A3_DOWN_TILE="${DSV41_OPT_MOE_W4A8_A3_DOWN_TILE:-256}"
+export DSV41_OPT_MOE_W4A8_A3_DOWN_SCHED="${DSV41_OPT_MOE_W4A8_A3_DOWN_SCHED:-4}"
 export DSV41_OPT_MARKERS_LOG="$RUNTIME_ROOT/dsv41_a3_markers.log"
 
 export VLLM_ASCEND_V41_A3_ASYNC_METADATA="${VLLM_ASCEND_V41_A3_ASYNC_METADATA:-1}"
