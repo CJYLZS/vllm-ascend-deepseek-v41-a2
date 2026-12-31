@@ -1,0 +1,22 @@
+# 0027: Ascend A3 (910C) EP8 AllGather comm gate for ep20_mid (DP=1, EP=8).
+# When DSV41_OPT_EP8_FORCE_ALLGATHER=1 on a DP=1, EP=8 instance (e.g. 2x TP8+EP8
+# 1P2D or single-node 1P1D), select MoECommType.ALLGATHER instead of MC2 so that
+# the 20-AIC fused ep20_mid W4A8 MoE kernel (DSV41_OPT_EP8_MOE=1) activates with
+# zero Dispatch/Combine overhead. Inert (default 0) on DP2xTP8+EP16 and Prefill.
+diff --git a/vllm_ascend/ascend_forward_context.py b/vllm_ascend/ascend_forward_context.py
+index 60f119494..3766059aa 100644
+--- a/vllm_ascend/ascend_forward_context.py
++++ b/vllm_ascend/ascend_forward_context.py
+@@ -494,6 +494,12 @@ def select_moe_comm_method(
+         moe_comm_type = MoECommType.ALLTOALL
+     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
+         moe_comm_type = MoECommType.ALLGATHER
++    elif (
++        __import__("os").environ.get("DSV41_OPT_EP8_FORCE_ALLGATHER", "0") == "1"
++        and vllm_config.parallel_config.data_parallel_size == 1
++        and get_ep_group().world_size == 8
++    ):
++        moe_comm_type = MoECommType.ALLGATHER
+     else:
+         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
+             num_tokens,

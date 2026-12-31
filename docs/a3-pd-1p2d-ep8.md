@@ -1,0 +1,73 @@
+# Ascend A3（910C / `9362`）双机 1P2D（`2×独立 TP8+EP8`）与单机 1P1D 部署与实测
+
+> 返回 A3 总览：[docs/A3.md](A3.md)
+
+基于 **8-Die 独立 Decode 实例（`TP8 + EP8, DP=1`）** 的两种部署形态：
+- **双机 1P2D（`A3_TOPOLOGY=2x_tp8_ep8`）**：Node 1 为 16-Die P（`DP4×PCP4`），Node 2 运行 2 个独立 8-Die D（`TP8+EP8, DP=1`）。
+- **单机 1P1D（`A3_TOPOLOGY=single_node_1p1d`）**：单台 16-Die A3 拆分为 8-Die P（Dies `0..7`，`DP2×PCP4`）+ 8-Die D（Dies `8..15`，`TP8+EP8, DP=1`）。
+
+---
+
+## 1. 实测数据（双机 1P2D `2×独立 TP8+EP8`，[`bench/bench_pd.py`](../bench/bench_pd.py)）
+
+- **测试口径**：[`bench/bench_pd.py`](../bench/bench_pd.py)（`FILLER` prompt、`/tokenize` 校准、`temperature=0`、`ignore_eos=True`、`reps=3` 取中位数；汇总 2 个独立 D 实例 Prometheus `/metrics`）。
+- **核心配置**：`max_model_len=1048576`（1M）、`KV_DTYPE=int8_swa_bf16`、DSpark `MTP=5`；
+  - **P 节点（16 Die）**：`DP4×PCP4×TP1 + EP`、`--enforce-eager`、`P_GPU_UTIL=0.90`；
+  - **D 节点（2 × 8 Die）**：2 个独立 `TP8 + EP8 (DP=1)` 实例、`FULL_DECODE_ONLY`（`cudagraph_capture_sizes=[6,12,24,48,96,192]`）+ `enable_static_kernel=true`、`D_GPU_UTIL=0.95`、`0027` `AllGatherCommImpl` + `ep20_mid (MAX_T=48)` + `rope_scatter_a2` + `mhc_a3` V8 (`fuse_dq + fuse_gate`) + `qb8` + `w8a8_nz` + `0018` QLI V2 + `0024` 异步元数据 + `0026` SMLA Replay 去重 + `fast_greedy_argmax`。
+- **单 8-Die D 实例 KV 容量**：`Available KV cache memory: 14.57 GiB / Die`，`NPU KV cache size: 7,436,863 tokens`（单实例 `7.09×` 1M 上下文，双实例合计 `14.87M tokens` / `14.18×` 1M 上下文）。
+
+### 1.1 Decode 稳态吞吐与时延（`1M` 上下文启动）
+
+**短上下文问答（`8K → 1K`）**：
+
+| 并发 `C` | 1 | 4 | 8 | 16 | 32 |
+|---|---:|---:|---:|---:|---:|
+| **每步 ITL (ms)** | **20.86** | **24.19** | **27.86** | **33.42** | **43.52** |
+| 单流吞吐 (tok/s, `A=3/4/5`) | 143.8 / 191.8 / 239.7 | 124.0 / 165.4 / 206.7 | 107.7 / 143.6 / 179.5 | 89.8 / 119.7 / 149.6 | 68.9 / 91.9 / 114.9 |
+| 聚合吞吐 (tok/s, `A=3/4/5`) | 144 / 192 / 240 | 496 / 661 / 827 | 861 / 1149 / 1436 | 1436 / 1915 / 2394 | **2206 / 2941 / 3676** |
+| TTFT 中位数 (s) | 0.400 | 0.602 | 0.762 | 0.739 | 0.824 |
+
+**Agent 多轮对话（`128K → 1K`）**：
+
+| 并发 `C` | 1 | 4 | 8 | 16 | 32 |
+|---|---:|---:|---:|---:|---:|
+| **每步 ITL (ms)** | **21.48** | **24.88** | **28.97** | **36.20** | **48.27** |
+| 单流吞吐 (tok/s, `A=3/4/5`) | 139.7 / 186.2 / 232.8 | 120.6 / 160.8 / 201.0 | 103.6 / 138.1 / 172.6 | 82.9 / 110.5 / 138.1 | 62.2 / 82.9 / 103.6 |
+| 聚合吞吐 (tok/s, `A=3/4/5`) | 140 / 186 / 233 | 482 / 643 / 804 | 828 / 1105 / 1381 | 1326 / 1768 / 2210 | **1989 / 2652 / 3315** |
+| TTFT 中位数 (s) | 0.393 | 0.544 | 0.831 | 0.915 | 0.998 |
+
+### 1.2 精度验证
+
+| 评测项 | 结果 | 备注 |
+|---|---|---|
+| **GSM8K-100**（`c=16`） | **`99 / 100`** | 0 错误 / 0 乱码，`mean_accept_len = 4.12 / 4.20` |
+| **NIAH**（`60K / 120K×2 / 240K`） | **`4 / 4 PASS`** | `240K TTFT 529.2 ms` |
+| **JSON / Tool Calling / 中文逻辑** | **`3 / 3 PASS`** | 结构化输出与工具调用正常 |
+
+---
+
+## 2. 启动命令
+
+### 2.1 双机 1P2D（`A3_TOPOLOGY=2x_tp8_ep8`）
+
+```bash
+# pd/cluster.a3.env 中设置 A3_TOPOLOGY="2x_tp8_ep8"
+# Node 1（P + Proxy）
+bash start-pd-a3.sh prepare
+bash start-pd-a3.sh p
+bash start-pd-a3.sh proxy
+
+# Node 2（D）
+BUILD_KERNELS=1 bash start-pd-a3.sh prepare
+bash start-pd-a3.sh d
+```
+
+### 2.2 单机 1P1D（`A3_TOPOLOGY=single_node_1p1d`）
+
+```bash
+# pd/cluster.a3.env 中设置 A3_TOPOLOGY="single_node_1p1d" 且 P_IP=D_IP=PROXY_IP
+BUILD_KERNELS=1 bash start-pd-a3.sh prepare
+bash start-pd-a3.sh p
+bash start-pd-a3.sh d
+bash start-pd-a3.sh proxy
+```

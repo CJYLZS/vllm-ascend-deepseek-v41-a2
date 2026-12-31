@@ -96,9 +96,9 @@ index 333333333..444444444 100644
 +        return False
 +    if method.use_expert_weight_list:
 +        return False
-+    if mlp_compute_input.activation != MoEActivation.SILU:
++    if getattr(mlp_compute_input, "activation", None) != MoEActivation.SILU:
 +        return False
-+    if mlp_compute_input.swiglu_limit != 10.0:
++    if getattr(mlp_compute_input, "swiglu_limit", None) != 10.0:
 +        return False
 +    layer = mlp_compute_input.layer
 +    if layer is None:
