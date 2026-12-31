@@ -4,7 +4,7 @@
 
 - **基座**：`vllm-ascend v0.35.0rc1`（`4ec488863`）、`vllm v0.35.0`（`4cc0dd4`）、CANN `9.3.0.P253`、Python `3.12.13`、`triton-ascend 3.6.0+dev20261215`、`memcache_hybrid 1.3.1`
 - **唯一配置源**：本目录 `base.conf`（历史基座分支 `v0340` / `v0320` / `v0300` / `v2` / `v1` 各自保留）
-- **Ascend A3（910C）参考**：基于 `v0.35.0rc1` 提供已验证补丁集与 1P1D 部署/实测记录，见 [`docs/A3.md`](A3.md)、[`series.a3.conf`](../series.a3.conf) 与 [`scripts/prepare-a3-tree.sh`](../scripts/prepare-a3-tree.sh)
+- **Ascend A3（910C）参考**：基于 `v0.35.0rc1` 提供已验证补丁集与 PD 部署/实测记录，见 [`docs/a3-pd-1p1d-ep16.md`](a3-pd-1p1d-ep16.md)、[`docs/a3-pd-1p2d-ep8.md`](a3-pd-1p2d-ep8.md)、[`series.a3.conf`](../series.a3.conf) 与 [`scripts/prepare-a3-tree.sh`](../scripts/prepare-a3-tree.sh)
 
 ---
 
@@ -234,7 +234,7 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-A2 默认清单 [`series.conf`](series.conf) 包含 **20 个 `vllm-ascend` 补丁**（另含可选 `1001`）+ **2 个 `vllm` 侧补丁**；A3 清单 [`series.a3.conf`](../series.a3.conf) 包含 **16 个 `vllm-ascend` 补丁**（15 个通用 + `0023`）。详细分类与上游 PR 跟踪见 [patches/MANIFEST.md](../patches/MANIFEST.md)：
+A2 默认清单 [`series.conf`](../series.conf) 包含 **20 个 `vllm-ascend` 补丁**（另含可选 `1001`）+ **2 个 `vllm` 侧补丁**；A3 清单见 [`series.a3.conf`](../series.a3.conf)。详细分类与上游 PR 跟踪见 [patches/MANIFEST.md](../patches/MANIFEST.md)：
 
 | 补丁 | 作用 |
 |---|---|

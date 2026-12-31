@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # start-server.sh —— 起 DeepSeek-V4.1-Flash（基座见 base.conf，本分支 = v0.35.0rc1）
-# A3（910C）请使用 scripts/prepare-a3-tree.sh 建树并参考 docs/A3.md 部署。
+# A3（910C）请使用 start-pd-a3.sh（见 docs/a3-pd-1p1d-ep16.md / docs/a3-pd-1p2d-ep8.md）部署。
 #
 # 单机 8 卡（Ascend 910B3 / A2）已验证配置。参数取自一次真实在跑的服务
 # （docker inspect 逐项核对），不是从文档抄的。
@@ -27,9 +27,9 @@ DEVICE="${DEVICE:-a2}"
 case "${DEVICE,,}" in
   a2|910b|910b3|910b4|910b4-1) ;;
   a3|910c|9362)
-    echo "FATAL: start-server.sh 仅面向单机 8 卡 A2（910B3）；A3（910C）请使用 scripts/prepare-a3-tree.sh 建树并参考 docs/A3.md 部署。" >&2
+    echo "FATAL: start-server.sh 仅面向单机 8 卡 A2（910B3）；A3（910C）请使用 start-pd-a3.sh（见 docs/a3-pd-1p1d-ep16.md / docs/a3-pd-1p2d-ep8.md）部署。" >&2
     exit 2 ;;
-  *) echo "FATAL: DEVICE=$DEVICE（应为 a2；A3 请见 docs/A3.md）" >&2; exit 2 ;;
+  *) echo "FATAL: DEVICE=$DEVICE（应为 a2；A3 请使用 start-pd-a3.sh）" >&2; exit 2 ;;
 esac
 
 HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"

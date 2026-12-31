@@ -4,7 +4,7 @@
 #
 # 仅提取镜像内 /vllm-workspace/{vllm-ascend,vllm} 并应用 series.a3.conf、
 # vllm.patch 及可选 vllm-ttft-cpu-opt.patch。不启动容器、不占用 NPU。
-# 验证配置、D 节点启动方式与 1P1D 实测数据见 docs/A3.md。
+# 验证配置与实测数据见 docs/a3-pd-1p1d-ep16.md 与 docs/a3-pd-1p2d-ep8.md。
 #
 # 用法：
 #   bash scripts/prepare-a3-tree.sh
@@ -165,4 +165,4 @@ echo "[a3-tree] 完成：vllm-ascend=${va_count} 个补丁，vllm=${vllm_count} 
 echo "[a3-tree] 启动容器时挂载："
 echo "  -v $SRC_DIR/vllm-ascend:/vllm-workspace/vllm-ascend:ro \\"
 echo "  -v $SRC_DIR/vllm:/vllm-workspace/vllm:ro"
-echo "[a3-tree] 参数、0023 开关与避坑清单见 docs/A3.md"
+echo "[a3-tree] 启动方式与实测数据见 docs/a3-pd-1p1d-ep16.md / docs/a3-pd-1p2d-ep8.md"

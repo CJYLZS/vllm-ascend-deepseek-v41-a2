@@ -1,8 +1,6 @@
 # Ascend A3（910C / `9362`）双机 1P2D（`2×独立 TP8+EP8`）与单机 1P1D 部署与实测
 
-> 返回 A3 总览：[docs/A3.md](A3.md)
-
-基于 **8-Die 独立 Decode 实例（`TP8 + EP8, DP=1`）** 的两种部署形态：
+基于 **8-Die 独立 Decode 实例（`TP8 + EP8, DP=1`）** 的两种 A3（`9362`，单机 16 Die × 64 GiB HBM）部署形态，基座镜像 `vllm-ascend:v0.35.0rc1`（`4ec488863`），使用补丁序列 [`series.a3.conf`](../series.a3.conf) 与 [`start-pd-a3.sh`](../start-pd-a3.sh)：
 - **双机 1P2D（`A3_TOPOLOGY=2x_tp8_ep8`）**：Node 1 为 16-Die P（`DP4×PCP4`），Node 2 运行 2 个独立 8-Die D（`TP8+EP8, DP=1`）。
 - **单机 1P1D（`A3_TOPOLOGY=single_node_1p1d`）**：单台 16-Die A3 拆分为 8-Die P（Dies `0..7`，`DP2×PCP4`）+ 8-Die D（Dies `8..15`，`TP8+EP8, DP=1`）。
 

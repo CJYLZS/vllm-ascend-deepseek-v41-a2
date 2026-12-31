@@ -30,7 +30,7 @@
 | `start-pd-a3.sh` / `pd/cluster.a3.env.example` | A3 多拓扑 PD 分离入口（`dp2_tp8_ep16` / `2x_tp8_ep8` / `single_node_1p1d`） |
 | `scripts/prepare-a3-tree.sh` | A3 镜像源码提取与补丁树构建脚本 |
 | `bench/` | 同口径单机（`bench.py`）与 PD（`bench_pd.py`）压测脚本 |
-| `docs/` | 分场景实测与部署文档（`a2-tp8.md`、`a2-pd-2p2d.md`、`A3.md`、`a3-pd-1p1d-ep16.md`、`a3-pd-1p2d-ep8.md`） |
+| `docs/` | 分场景实测与部署文档（`a2-tp8.md`、`a2-pd-2p2d.md`、`a3-pd-1p1d-ep16.md`、`a3-pd-1p2d-ep8.md`） |
 
 ### 升级基座镜像的标准流程（三路复演）
 

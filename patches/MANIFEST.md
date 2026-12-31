@@ -11,7 +11,7 @@
 补丁清单按硬件分层维护，共用 `patches/` 目录：
 
 - `series.conf`：Ascend A2（910B3）默认完整清单。
-- `series.a3.conf`：Ascend A3（910C / `9362`）多拓扑验证清单（含 `0018`/`0023`–`0027` 与 `vllm-fast-greedy-argmax.patch`；配套建树脚本 `scripts/prepare-a3-tree.sh`、一键多拓扑起服 `start-pd-a3.sh` + `pd/cluster.a3.env.example`，以及总览 `docs/A3.md` 与分场景实测 `docs/a3-pd-1p1d-ep16.md` / `docs/a3-pd-1p2d-ep8.md`）。
+- `series.a3.conf`：Ascend A3（910C / `9362`）多拓扑验证清单（含 `0018`/`0023`–`0027` 与 `vllm-fast-greedy-argmax.patch`；配套建树脚本 `scripts/prepare-a3-tree.sh`、一键多拓扑起服 `start-pd-a3.sh` + `pd/cluster.a3.env.example`，以及分场景实测 `docs/a3-pd-1p1d-ep16.md` / `docs/a3-pd-1p2d-ep8.md`）。
 
 | Patch | 分类 | 关联 PR/Issue | 同步状态 | 备注 |
 | --- | --- | --- | --- | --- |

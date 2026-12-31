@@ -1,8 +1,6 @@
 # Ascend A3（910C / `9362`）双机 1P1D（`DP2×TP8 + EP16`）部署与实测
 
-> 返回 A3 总览：[docs/A3.md](A3.md)
-
-在 **2 × Ascend 910C（`9362`，每机 16 Die × 64 GiB HBM）** 上以 **`A3_TOPOLOGY=dp2_tp8_ep16`** 部署 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（1 Prefill + 1 联合 Decode + Proxy）。
+在 **2 × Ascend 910C（`9362`，每机 16 Die × 64 GiB HBM，单 Die `20 AIC / 40 AIV`, `dav-2201`）** 上以 **`A3_TOPOLOGY=dp2_tp8_ep16`** 部署 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（1 Prefill + 1 联合 Decode + Proxy），基座镜像 `vllm-ascend:v0.35.0rc1`（`4ec488863`），使用补丁序列 [`series.a3.conf`](../series.a3.conf) 与 [`start-pd-a3.sh`](../start-pd-a3.sh)。
 
 ---
 
@@ -63,16 +61,22 @@
 
 ---
 
-## 2. 启动命令
+## 2. 部署步骤
 
 ```bash
-# pd/cluster.a3.env 中设置 A3_TOPOLOGY="dp2_tp8_ep16"
+# 复制模板并填写 IMAGE / MODEL / P_IP / D_IP / PROXY_IP / NIC_NAME，设置 A3_TOPOLOGY="dp2_tp8_ep16"
+cp pd/cluster.a3.env.example pd/cluster.a3.env && vi pd/cluster.a3.env
+
 # Node 1（P + Proxy）
 bash start-pd-a3.sh prepare
 bash start-pd-a3.sh p
 bash start-pd-a3.sh proxy
 
-# Node 2（D）
+# Node 2（D：BUILD_KERNELS=1 首次同步编译 AscendC Decode 内核）
 BUILD_KERNELS=1 bash start-pd-a3.sh prepare
 bash start-pd-a3.sh d
+
+# 状态检查与停机
+bash start-pd-a3.sh status
+bash start-pd-a3.sh stop
 ```
