@@ -1097,7 +1097,7 @@ if [ "${WAIT:-0}" = "1" ]; then
     n_conn=$(grep -c 'Creating v1 connector with name: AscendStoreConnector' "$LOG" || true)
     n_reg=$(grep -c 'RegisterBaseInfo.*register capacity' "$LOG" || true)
     d_hit=$(grep -c 'use_hybrid: True' "$LOG" || true)
-    cap=$(curl -sf --max-time 3 "http://127.0.0.1:${KV_METRICS_PORT}/metrics" 2>/dev/null \
+    cap=$(curl -sf --max-time 3 "http://${KV_META_HOST:-127.0.0.1}:${KV_METRICS_PORT}/metrics" 2>/dev/null \
           | awk -F'[{} ]' '/^memcache_total_capacity_bytes/{s+=$NF} END{printf "%.1f", s/1073741824}')
     echo "[start] 校验：AscendStore connector ${n_conn}/${TP}，rank 登记 ${n_reg}，池容量 ${cap:-?} GiB"
     [ "$n_conn" -ge "$TP" ] || { echo "[start] FATAL: connector 只建了 ${n_conn} 个，期望 ${TP}" >&2; exit 7; }

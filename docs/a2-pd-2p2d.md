@@ -1,6 +1,6 @@
-# A2（910B4）4 机 2P2D PD 分离部署与实测
+# A2（910B4）通用 `nPmD` PD 分离部署与 4 机 2P2D 实测
 
-在 **4 × 8 卡 Ascend 910B4（A2，64 GiB HBM）** 集群上基于 `MooncakeConnectorV2` + RoCE 光口部署 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（2 Prefill + 2 Decode + Proxy），启用全套 A2 补丁（`0001–0022` 含 `0019` 异步元数据 + 5 套 AscendC 内核 + `PGO` + Decode 侧 `STATIC_KERNEL=1`）。
+在 **Ascend 910B4（A2，64 GiB HBM）** 集群上基于 `MooncakeConnectorV2` + RoCE 光口部署 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（支持 `1P1D` / `2P2D` / `3P5D` / `4P4D` 等任意 `nPmD` 拓扑，下述实测基于 4 机 2P2D + Proxy），启用全套 A2 补丁（`0001–0022` 含 `0019` 异步元数据 + 5 套 AscendC 内核 + `PGO` + Decode 侧 `STATIC_KERNEL=1`）。启动与编排层采用纯 Python 标准库实现（[`launcher/`](../launcher/)，兼容 Python 3.7+），对外保留原 Shell 入口与旧版 `2P2D` `cluster.env` 100% 兼容。
 
 ---
 
@@ -82,16 +82,18 @@
 
 ---
 
-## 2. 架构与端口规划
+## 2. 架构与端口规划（支持任意 `nPmD`）
 
-| 节点 | 角色与容器名 | HTTP 端口 | Mooncake `kv_port` | 关键模式 |
+在 `pd/cluster.env` 中通过 `P_IPS=(...)` 和 `D_IPS=(...)` 声明任意数量的 Prefill / Decode 节点（亦 100% 向后兼容旧版 `P1_IP/P2_IP/D1_IP/D2_IP` 写法），HTTP 端口与 Mooncake `kv_port` 默认按基址自动派生（也可通过 `P_PORTS` / `D_PORTS` / `P_KV_PORTS` / `D_KV_PORTS` 显式覆盖）：
+
+| 节点（以 2P2D 为例） | 角色与容器名 | HTTP 端口（默认基址） | Mooncake `kv_port`（默认基址） | 关键模式 |
 |---|---|---:|---:|---|
-| Node 1 (`P1_IP`) | Prefill `dsv41-p1` + Proxy `dsv41-pd-proxy` | `8101` / `8000` | `30001` | `PCP4×TP2`, `BAT=16384`, `lpt=8192`, `--enforce-eager`, `STATIC_KERNEL=0` |
-| Node 2 (`P2_IP`) | Prefill `dsv41-p2` | `8102` | `30002` | `PCP4×TP2`, `BAT=16384`, `lpt=8192`, `--enforce-eager`, `STATIC_KERNEL=0` |
-| Node 3 (`D1_IP`) | Decode `dsv41-d1` | `8201` | `30101` | `TP8`, `FULL_AND_PIECEWISE`, `STATIC_KERNEL=1` |
-| Node 4 (`D2_IP`) | Decode `dsv41-d2` | `8202` | `30102` | `TP8`, `FULL_AND_PIECEWISE`, `STATIC_KERNEL=1` |
+| `P_IPS[0]` (`p1`) | Prefill `dsv41-p1` + Proxy `dsv41-pd-proxy` | `8101` (`8100+k`) / `8000` | `30001` (`30000+k`) | `PCP4×TP2`, `BAT=16384`, `lpt=8192`, `--enforce-eager`, `STATIC_KERNEL=0` |
+| `P_IPS[1..N-1]` (`p2..pN`) | Prefill `dsv41-p2..pN` | `8102..8100+N` | `30002..30000+N` | `PCP4×TP2`（重并发 650K+ 可切 `PCP2×TP4 @ BAT=8192 + lpt=4096`） |
+| `D_IPS[0..M-1]` (`d1..dM`) | Decode `dsv41-d1..dM` | `8201..8200+M` | `31001..31000+M` | `TP8`, `FULL_AND_PIECEWISE`, `STATIC_KERNEL=1` |
 
-**需放通端口**：`8000`（对外 API）、`8101/8102/8201/8202`（Proxy ↔ 后端）、`30000–30200`（Mooncake `kv_port` 及相邻 RPC 端口）、`20000–28000`（ADXL 动态传输段，`kv_port` 严禁落在此段）。
+- **Proxy 关键参数**：默认 `PROXY_WORKERS="4"`（避免 500K–700K 长请求单进程 JSON 序列化瓶颈）；`PROXY_PREFILL_AFFINITY="1"` 默认开启前缀亲和，若已开启跨机 MemCache 且存在高并发超长请求，可设 `PROXY_PREFILL_AFFINITY="0"` 切换为 min-heap 均衡。
+- **需放通端口**：`8000`（对外 API）、`8101..8100+N` / `8201..8200+M`（Proxy ↔ 后端）、`30000–31200`（Mooncake `kv_port` 及相邻 RPC 端口）、`20000–28000`（ADXL 动态传输段，`kv_port` 严禁落在此段）。
 
 ---
 
@@ -122,33 +124,33 @@ bash pd/01_preflight.sh --peer-npu-ip <PEER_NPU0_IP>
 # 仅在 Node 1 执行
 bash start-pd.sh prepare
 
-# 将 repo 与 tree 同步至 Node 2/3/4（按实际路径调整）
-for ip in "$P2_IP" "$D1_IP" "$D2_IP"; do
+# 将 repo 与 tree 同步至其余节点（按实际路径与节点 IP 调整）
+for ip in "${P_IPS[@]:1}" "${D_IPS[@]}"; do
   tar -C /data/dsv41-pd -cf - repo tree | ssh "$ip" "tar -C /data/dsv41-pd -xf -"
 done
 ```
 
 > 若宿主机未安装 `git`/`patch`，可用镜像内自带的 `git` 做薄包装脚本加入 `PATH`（`docker run --rm -v <dir>:<dir> --entrypoint git <IMAGE> "$@"`）。
 
-### 第 4 步：启动 P1 / P2 / D1 / D2 与 Proxy
+### 第 4 步：启动 `p1..pN` / `d1..dM` 与 Proxy
 
-建议先启动 `P1`、`P2` 与 `D1`；待 `D1` 首次完成 `STATIC_KERNEL=1` 编译并生成快载快照（`static_kernel_install_cache/`）后，直接将 `D1` 缓存同步到 `D2` 再起 `D2`（图捕获可从 `~34 min` 缩短至 **`~26–30 s`**）：
+建议先启动各 Prefill 节点与 `D1`；待 `D1` 首次完成 `STATIC_KERNEL=1` 编译并生成快载快照（`static_kernel_install_cache/`）后，直接将 `D1` 缓存同步到 `D2..DM` 再并行拉起（图捕获可从 `~34 min` 缩短至 **`~26–30 s`**）。各节点也支持 `bash start-pd.sh auto` 根据本机 `NIC_NAME` IP 自动匹配对应 `p<k>` / `d<k>` 角色：
 
 ```bash
 # Node 1（Prefill 1 + Proxy）
-bash start-pd.sh p1
+bash start-pd.sh p1     # 或任意节点统一执行 bash start-pd.sh auto
 bash start-pd.sh proxy
 
-# Node 2（Prefill 2）
+# 其他 Prefill 节点（p2..pN）
 bash start-pd.sh p2
 
-# Node 3（Decode 1，首次冷编静态核并落盘快载快照）
+# Decode 1（首次冷编静态核并落盘快载快照）
 bash start-pd.sh d1
 
-# 待 D1 /health 返回 200 后，同步静态核缓存至 Node 4 再起 D2
-ssh "$D1_IP" "tar -C $CACHE_DIR -cf - static_kernel_install_cache static_kernel_compile_outputs" \
-  | ssh "$D2_IP" "tar -C $CACHE_DIR -xf -"
-ssh "$D2_IP" "cd /path/to/repo && bash start-pd.sh d2"
+# 待 D1 /health 返回 200 后，同步静态核缓存至其余 Decode 节点再起 d2..dM
+ssh "${D_IPS[0]}" "tar -C $CACHE_DIR -cf - static_kernel_install_cache static_kernel_compile_outputs" \
+  | ssh "${D_IPS[1]}" "tar -C $CACHE_DIR -xf -"
+ssh "${D_IPS[1]}" "cd /path/to/repo && bash start-pd.sh d2"
 ```
 
 ### 第 5 步：冒烟验收与同口径压测
@@ -157,11 +159,11 @@ ssh "$D2_IP" "cd /path/to/repo && bash start-pd.sh d2"
 # 4 后端 /health + 非流式/流式/4并发 + KV 传输审计
 bash pd/03_smoke_and_diag.sh
 
-# 同口径 8K/128K/256K + 冷 Prefill 压测
+# 同口径 8K/128K/256K + 冷 Prefill 压测（以 2P2D 默认端口为例）
 python3 bench/bench_pd.py \
   --proxy-url "http://${PROXY_IP}:${PROXY_PORT}" \
-  --tok-url "http://${P1_IP}:${P1_PORT}" \
-  --decoder-urls "http://${D1_IP}:${D1_PORT},http://${D2_IP}:${D2_PORT}"
+  --tok-url "http://${P_IPS[0]}:$((P_PORT_BASE + 1))" \
+  --decoder-urls "http://${D_IPS[0]}:$((D_PORT_BASE + 1)),http://${D_IPS[1]}:$((D_PORT_BASE + 2))"
 ```
 
 ---
@@ -189,11 +191,14 @@ PD_SAVE_DECODE_CACHE="1"        # D_KV_OFFLOAD=1 时生效
 
 ---
 
-## 5. 常用运维与一键回退
+## 5. 常用运维、本地单测与一键回退
 
 ```bash
 bash start-pd.sh status        # 查看当前节点 PD 容器与 NPU HBM
 bash start-pd.sh stop          # 停止 PD 容器并等待显存回落 <5 GiB
 bash start-pd.sh standalone    # 紧急回退：在当前节点拉起单机 TP8 同构服务
 bash pd/03_smoke_and_diag.sh --collect   # 故障时离线打包诊断日志
+
+# 修改 launcher/ 或 cluster.env 解析逻辑后，可在任意机器（无需 NPU/Docker）跑纯标准库回归单测：
+PYTHONPATH=. python3 -m unittest discover -s tests/ut/launcher -v
 ```

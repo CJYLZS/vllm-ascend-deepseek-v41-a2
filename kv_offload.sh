@@ -107,8 +107,9 @@ kv_offload_plan() {
     *) echo "FATAL: 未知 KV_PROTOCOL=$KV_PROTOCOL（host_shm|host_tcp|device_rdma|host_rdma）" >&2; exit 2 ;;
   esac
 
+  local ranks="${KV_LOCAL_RANKS:-${TP:-8}}"
   local machine
-  machine=$(awk -v a="$KV_DRAM_GB" -v b="${TP:-8}" 'BEGIN{printf "%.1f", a*b}')
+  machine=$(awk -v a="$KV_DRAM_GB" -v b="$ranks" 'BEGIN{printf "%.1f", a*b}')
 
   mkdir -p "$KV_CONF_DIR"
   # 引擎侧：dram.size 是**每 rank**，8 卡要 ×8 内存（8 卡 2GB ⇒ 整机 16GB）
@@ -174,7 +175,7 @@ EOF
   KV_ARGS=(--kv-transfer-config
     "{\"kv_connector\":\"AscendStoreConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"backend\":\"memcache\"}}")
 
-  echo "[kv] kv_offload=1 protocol=$KV_PROTOCOL dram=${KV_DRAM_GB}GB/rank (整机 ${machine}GB，${TP:-8} rank) hugepages=$hp_status"
+  echo "[kv] kv_offload=1 protocol=$KV_PROTOCOL dram=${KV_DRAM_GB}GB/rank (整机 ${machine}GB，${ranks} rank) hugepages=$hp_status"
   echo "[kv]            conf=$KV_CONF_DIR/mmc-local.conf -> $KV_CONF_IN_CT/mmc-local.conf"
   echo "[kv]            meta=$KV_META_NAME ($KV_META_HOST:$KV_META_PORT/:$KV_STORE_PORT/:$KV_METRICS_PORT, start_meta=$KV_START_META)"
 }
