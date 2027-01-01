@@ -10,7 +10,7 @@
 #      - D node (16 dies): 2 x independent (TP8 + EP8, DP=1) (ports 7100, 7101),
 #                          AllGather + ep20_mid + rope_scatter_a2 + mhc_fuse_dq
 #   3. single_node_1p1d (1-Node 1P1D, single 16-Die A3 server):
-#      - P container (Dies 0..7):  DP2 x PCP4 x TP1 + EP (ports 7100-7101), eager mode
+#      - P container (Dies 0..7):  PCP2 x TP4 + EP8 (port 7100), eager mode, MegaMoe(mc2=3) + BAT=8192 + lpt=4096
 #      - D container (Dies 8..15): 1 x (TP8 + EP8, DP=1) (port 7102),
 #                                  AllGather + ep20_mid + rope_scatter_a2 + mhc_fuse_dq
 #
@@ -143,20 +143,105 @@ case "$ACTION" in
   p|prefill)
     OPP_PATH="$(build_opp_path 0)"
     if [ "$A3_TOPOLOGY" = "single_node_1p1d" ]; then
-      P_DP_SIZE=2
       P_DEV_START=0
       P_DEV_END=7
       GEN_SCRIPT="$RUNTIME_ROOT/run_prefill_a3_8die.sh"
+      P_SHARED_EXPERT_DP_EFF="${P_SHARED_EXPERT_DP:-true}"
+      P_GPU_UTIL_EFF="${P_GPU_UTIL:-0.91}"
     else
       P_DP_SIZE=4
       P_DEV_START=0
       P_DEV_END=15
       GEN_SCRIPT="$RUNTIME_ROOT/run_prefill_a3.sh"
+      P_GPU_UTIL_EFF="${P_GPU_UTIL:-0.90}"
     fi
 
     if [ "$DRY_RUN" != "1" ]; then
       mkdir -p "$RUNTIME_ROOT"
-      cat > "$GEN_SCRIPT" <<EOF
+      if [ "$A3_TOPOLOGY" = "single_node_1p1d" ]; then
+        cat > "$GEN_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+unset https_proxy http_proxy
+export HCCL_IF_IP="$P_IP"
+export GLOO_SOCKET_IFNAME="$NIC_EFF"
+export TP_SOCKET_IFNAME="$NIC_EFF"
+export HCCL_SOCKET_IFNAME="$NIC_EFF"
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_USE_FASTOKENS=1
+export VLLM_ENGINE_READY_TIMEOUT_S=36000
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_EXEC_TIMEOUT=3600
+export HCCL_BUFFSIZE=1024
+export HCCL_OP_EXPANSION_MODE=AIV
+export PYTHONHASHSEED=0
+export ASCEND_CUSTOM_OPP_PATH="$OPP_PATH"
+export MC_TRANSFER_TIMEOUT="$MC_TRANSFER_TIMEOUT"
+
+# Keep Decode-only AscendC kernels disabled on Prefill
+export DSV41_OPT_ASYNC_DEV_META=0
+export DSV41_OPT_EP8_MOE=0
+export DSV41_OPT_EP8_FORCE_ALLGATHER=0
+export DSV41_OPT_MHC=0
+export DSV41_OPT_QB8=0
+export DSV41_OPT_W8A8_NZ=0
+export DSV41_OPT_MOE_W4A8_A3=0
+export DSV41_OPT_ROPE_SCATTER_A2=0
+export DSV41_OPT_MOE_INIT_REUSE_DQ=0
+export DSV41_OPT_HOP8_AR=0
+export DSV41_OPT_HOP8_FUSE_ADD=0
+
+if [ "${P_KV_OFFLOAD:-0}" = "1" ]; then
+  export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-/data/config/mmc-local.conf}"
+  export LD_LIBRARY_PATH="/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}:/usr/local/lib/"
+  KV_CONFIG='{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_port":"$P_KV_PORT","engine_id":"0","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"$P_KV_PORT"},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":true}}]}}'
+else
+  KV_CONFIG='{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"$P_KV_PORT","engine_id":"0"}'
+fi
+
+KV_ARGS=()
+if [ "$KV_DTYPE" != "auto" ]; then
+  KV_ARGS+=(--kv-cache-dtype "$KV_DTYPE")
+fi
+
+# 8-Die Prefill: PCP2 x TP4 + EP8 on Dies 0..7 (port $P_PORT_BASE)
+export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+exec vllm serve "$MODEL" \\
+  --host 0.0.0.0 \\
+  --port "$P_PORT_BASE" \\
+  --tensor-parallel-size 4 \\
+  --prefill-context-parallel-size 2 \\
+  --enable-expert-parallel \\
+  --default-chat-template-kwargs '{"enable_thinking": false}' \\
+  --seed 1024 \\
+  --served-model-name "$SERVED_NAME" \\
+  --max-model-len "$MAXLEN" \\
+  --max-num-batched-tokens "${P_MAX_NUM_BATCHED_TOKENS:-8192}" \\
+  --long-prefill-token-threshold "${P_LONG_PREFILL_THRESHOLD:-4096}" \\
+  --max-num-seqs "${P_MAX_NUM_SEQS:-16}" \\
+  --speculative-config '{"num_speculative_tokens": 5, "method": "dspark"}' \\
+  --trust-remote-code \\
+  --block-size 128 \\
+  "\${KV_ARGS[@]}" \\
+  --tokenizer-mode deepseek_v41 \\
+  --reasoning-parser deepseek_v41 \\
+  --tool-call-parser deepseek_v41 \\
+  --enable-auto-tool-choice \\
+  --safetensors-load-strategy lazy \\
+  --gpu-memory-utilization "$P_GPU_UTIL_EFF" \\
+  --quantization ascend \\
+  --enforce-eager \\
+  --swa-bounded-replay \\
+  --enable-prefix-caching \\
+  --enable-chunked-prefill \\
+  --enable-prompt-tokens-details \\
+  --engram-config '{"cpu_offload": true}' \\
+  --additional-config '{"enable_cpu_binding": true, "weight_nz_mode": 2, "enable_fused_mc2": 3, "enable_flashcomm1": false, "multistream_overlap_shared_expert": false, "enable_shared_expert_dp": $P_SHARED_EXPERT_DP_EFF, "enable_pcp_o_proj_weight_sharding": false}' \\
+  --kv-transfer-config "\$KV_CONFIG"
+EOF
+      else
+        cat > "$GEN_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -220,6 +305,7 @@ for local_rank in \$(seq 0 $((P_DP_SIZE - 1))); do
     --served-model-name "$SERVED_NAME" \\
     --max-model-len "$MAXLEN" \\
     --max-num-batched-tokens "${P_MAX_NUM_BATCHED_TOKENS:-8192}" \\
+    --long-prefill-token-threshold "${P_LONG_PREFILL_THRESHOLD:-4096}" \\
     --max-num-seqs "${P_MAX_NUM_SEQS:-16}" \\
     --speculative-config '{"num_speculative_tokens": 5, "method": "dspark"}' \\
     --trust-remote-code \\
@@ -230,7 +316,7 @@ for local_rank in \$(seq 0 $((P_DP_SIZE - 1))); do
     --tool-call-parser deepseek_v41 \\
     --enable-auto-tool-choice \\
     --safetensors-load-strategy lazy \\
-    --gpu-memory-utilization "${P_GPU_UTIL:-0.90}" \\
+    --gpu-memory-utilization "$P_GPU_UTIL_EFF" \\
     --quantization ascend \\
     --enforce-eager \\
     --swa-bounded-replay \\
@@ -244,6 +330,7 @@ for local_rank in \$(seq 0 $((P_DP_SIZE - 1))); do
 done
 wait
 EOF
+      fi
       chmod +x "$GEN_SCRIPT"
     fi
 
@@ -635,8 +722,8 @@ EOF
     PROXY_SCRIPT="/vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py"
     PROXY_LOG_DIR="$RUNTIME_ROOT/$PROXY_NAME"
     if [ "$A3_TOPOLOGY" = "single_node_1p1d" ]; then
-      P_HOSTS=("$P_IP" "$P_IP")
-      P_PORTS=("$P_PORT_BASE" "$((P_PORT_BASE + 1))")
+      P_HOSTS=("$P_IP")
+      P_PORTS=("$P_PORT_BASE")
       D_HOSTS=("$D_IP")
       D_PORTS=("$D_PORT_BASE")
     else
