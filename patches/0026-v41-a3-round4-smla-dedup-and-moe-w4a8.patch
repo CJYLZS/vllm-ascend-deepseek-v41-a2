@@ -10,12 +10,11 @@ index 111111111..222222222 100644
  try:
      _V41_TRITON_ROPE_MAX_M = int(os.environ.get("VLLM_ASCEND_V41_TRITON_ROPE_MAX_M", "32"))
  except Exception:  # noqa: BLE001
-@@ -2025,6 +2026,7 @@
-             or (
-                 getattr(common, "replay_start", None) is not None
-                 and not self._uses_a5_packed_cache
-+                and not _V41_REPLAY_SMLA_DEDUP
-             )
+@@ -2023,5 +2024,5 @@
+         separate_smla = (
+             kwargs.get("v41_smla_override", False)
+-            or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache)
++            or (getattr(common, "replay_start", None) is not None and not self._uses_a5_packed_cache and not _V41_REPLAY_SMLA_DEDUP)
              or kwargs.get("replay_start") is not None
              or kwargs.get("ori_sparse_indices") is not None
 @@ -2421,7 +2423,7 @@
