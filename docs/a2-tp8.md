@@ -3,7 +3,7 @@
 在 **8 × Ascend 910B3（A2）** 单机上服务 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（兼容 `1017` 权重），基于官方 **vllm-ascend v0.35.0rc1**（Model Runner V2）。
 
 - **基座**：`vllm-ascend v0.35.0rc1`（`4ec488863`）、`vllm v0.35.0`（`4cc0dd4`）、CANN `9.3.0.P253`、Python `3.12.13`、`triton-ascend 3.6.0+dev20261215`、`memcache_hybrid 1.3.1`
-- **唯一配置源**：本目录 `base.conf`（历史基座分支 `v0340` / `v0320` / `v0300` / `v2` / `v1` 各自保留）
+- **唯一配置源**：本目录 `base.conf`（其他基座分支 `v0340` / `v0320` / `v0300` / `v2` / `v1` 各自保留）
 - **Ascend A3（910C）参考**：基于 `v0.35.0rc1` 提供已验证补丁集与 PD 部署/实测记录，见 [`docs/a3-pd-1p1d-ep16.md`](a3-pd-1p1d-ep16.md)、[`docs/a3-pd-1p2d-ep8.md`](a3-pd-1p2d-ep8.md)、[`series.a3.conf`](../series.a3.conf) 与 [`scripts/prepare-a3-tree.sh`](../scripts/prepare-a3-tree.sh)
 
 ---
@@ -263,8 +263,6 @@ A2 默认清单 [`series.conf`](../series.conf) 包含 **20 个 `vllm-ascend` �
 | `vllm-ttft-cpu-opt.patch` | `validate_token_ids` C 级快路径与 `array('i')` 零拷贝 SHA-256 block hash |
 | `vllm.patch` | `deepseek_v41_encoding.py`：控制 token 零宽空格逃逸与空 developer content 保护 |
 
-> 注：原 `0003`、`0101`、`vllm-ec.patch`、`vllm-1214.patch` 已由上游内置，原 `0011` 由 `0013` + `0014` 替代；上述退役文件已从工作树移除（保留在 git 历史）。
-
 ---
 
 ## 9. 换基座（升级新镜像）
@@ -275,6 +273,6 @@ A2 默认清单 [`series.conf`](../series.conf) 包含 **20 个 `vllm-ascend` �
 
 ## 10. License
 
-- 本仓库中的原创脚本（`start-server.sh`、`base.sh`、`kv_offload.sh`、`base.conf`、`pgo/build_scripts/`、`bench/`、`tests/` 等）、文档及原创补丁均采用 **[Apache License 2.0](../LICENSE)** 授权，允许用于内部测试、生产部署、修改及在保留版权与许可声明的前提下再分发。
+- 本仓库中的原创脚本（`start-server.sh`、`launcher/`、`base.conf`、`pgo/build_scripts/`、`bench/`、`tests/` 等）、文档及原创补丁均采用 **[Apache License 2.0](../LICENSE)** 授权，允许用于内部测试、生产部署、修改及在保留版权与许可声明的前提下再分发。
 - 补丁中包含的上游代码上下文及 `L1` 上游 backport（如 `0013`、`0015` 等，来源见 [patches/MANIFEST.md](../patches/MANIFEST.md)）保留上游 **vLLM** / **vLLM-Ascend** 原有的 **Apache-2.0** 版权与许可声明。
 - GitHub Release（`pgo-py3.12.13-aarch64`）附带的预编译 `libpython3.12.so.1.0`（以及通过 `pgo/build_scripts/` 本地构建的同名产物）由上游 CPython 3.12.13 源码编译而来：构建脚本按本仓库 **Apache-2.0** 授权，编译产出的 CPython 二进制遵循上游 **[Python Software Foundation License Version 2 (PSF-2.0)](https://docs.python.org/3/license.html)**（允许内部测试、生产使用及在保留 CPython 许可声明的前提下再分发）。

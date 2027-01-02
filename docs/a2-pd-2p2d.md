@@ -1,6 +1,6 @@
 # A2（910B4）通用 `nPmD` PD 分离部署与 4 机 2P2D 实测
 
-在 **Ascend 910B4（A2，64 GiB HBM）** 集群上基于 `MooncakeConnectorV2` + RoCE 光口部署 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（支持 `1P1D` / `2P2D` / `3P5D` / `4P4D` 等任意 `nPmD` 拓扑，下述实测基于 4 机 2P2D + Proxy），启用全套 A2 补丁（`0001–0022` 含 `0019` 异步元数据 + 5 套 AscendC 内核 + `PGO` + Decode 侧 `STATIC_KERNEL=1`）。启动与编排层采用纯 Python 标准库实现（[`launcher/`](../launcher/)，兼容 Python 3.7+），对外保留原 Shell 入口与旧版 `2P2D` `cluster.env` 100% 兼容。
+在 **Ascend 910B4（A2，64 GiB HBM）** 集群上基于 `MooncakeConnectorV2` + RoCE 光口部署 `DeepSeek-V4.1-Flash-1214-w4a8-Ascend`（支持 `1P1D` / `2P2D` / `3P5D` / `4P4D` 等任意 `nPmD` 拓扑，下述实测基于 4 机 2P2D + Proxy），启用全套 A2 补丁（`0001–0022` 含 `0019` 异步元数据 + 5 套 AscendC 内核 + `PGO` + Decode 侧 `STATIC_KERNEL=1`）。启动与编排层采用纯 Python 标准库实现（[`launcher/`](../launcher/)，兼容 Python 3.7+），对外提供 `start-pd.sh` 等 Shell 入口。
 
 ---
 
@@ -84,7 +84,7 @@
 
 ## 2. 架构与端口规划（支持任意 `nPmD`）
 
-在 `pd/cluster.env` 中通过 `P_IPS=(...)` 和 `D_IPS=(...)` 声明任意数量的 Prefill / Decode 节点（亦 100% 向后兼容旧版 `P1_IP/P2_IP/D1_IP/D2_IP` 写法），HTTP 端口与 Mooncake `kv_port` 默认按基址自动派生（也可通过 `P_PORTS` / `D_PORTS` / `P_KV_PORTS` / `D_KV_PORTS` 显式覆盖）：
+在 `pd/cluster.env` 中通过 `P_IPS=(...)` 和 `D_IPS=(...)` 声明任意数量的 Prefill / Decode 节点（亦支持 `P1_IP/P2_IP/D1_IP/D2_IP` 逐项写法），HTTP 端口与 Mooncake `kv_port` 默认按基址自动派生（也可通过 `P_PORTS` / `D_PORTS` / `P_KV_PORTS` / `D_KV_PORTS` 显式覆盖）：
 
 | 节点（以 2P2D 为例） | 角色与容器名 | HTTP 端口（默认基址） | Mooncake `kv_port`（默认基址） | 关键模式 |
 |---|---|---:|---:|---|
@@ -187,7 +187,7 @@ PD_SAVE_DECODE_CACHE="1"        # D_KV_OFFLOAD=1 时生效
   - `P1 + P2` 16 rank 零报错注册 **`256 GiB`** 共享 DRAM 池；
   - 跨机 PUT → GET 验证（`P1` 写入从未见过的 `16K` prompt → `P2` 直接拉取）：`P1` 冷算 `1.364s` → `P2` 跨机命中 **`16,000 / 16,048` tokens（100% 完整块）** 仅 **`0.412s`（`3.31×` 提速）**；Proxy 全链路续写 32 tokens **`0.861s`**。
   - **驱动要求**：`D_KV_OFFLOAD=1`（Decode 侧 `AscendStoreConnector` + `save_decode_cache=true`）在 A2/A3 上需要 **`HDK >= 26.1.0`**；低版本驱动仅开 `P_KV_OFFLOAD=1` 即可。
-  - **大页扩容（1 TiB 内存主机实测 `KV_DRAM_GB=64` → 4 节点 `2.0 TiB` 共享池）**：当单机 `KV_DRAM_GB × 8` 接近或超过容器 `--shm-size 512g`（需扣去 Engram 约 `206 GiB`）时，在各节点预分配 `520 GiB` 静态 2MB 大页（`sysctl -w vm.nr_hugepages=266240`）并挂载 `/dev/hugepages`（`kv_offload.sh` 默认 `KV_HUGEPAGES=auto` 自动挂载），HYBM 会从 hugetlbfs 分配全部 `512 GiB/节点`（32 ranks 合计 `2.0 TiB`）。**注意**：接入同一 `mmc-meta` 的所有节点必须使用一致的 `KV_DRAM_GB`（SMEM `CheckRankConfigConsistency` 强制校验），调整容量前需重启 `dsv41-pd-mmc-meta` 清空旧元数据。
+  - **大页扩容（1 TiB 内存主机实测 `KV_DRAM_GB=64` → 4 节点 `2.0 TiB` 共享池）**：当单机 `KV_DRAM_GB × 8` 接近或超过容器 `--shm-size 512g`（需扣去 Engram 约 `206 GiB`）时，在各节点预分配 `520 GiB` 静态 2MB 大页（`sysctl -w vm.nr_hugepages=266240`）并挂载 `/dev/hugepages`（`launcher/core/kv_offload.py` 默认 `KV_HUGEPAGES=auto` 自动挂载），HYBM 会从 hugetlbfs 分配全部 `512 GiB/节点`（32 ranks 合计 `2.0 TiB`）。**注意**：接入同一 `mmc-meta` 的所有节点必须使用一致的 `KV_DRAM_GB`（SMEM `CheckRankConfigConsistency` 强制校验），调整容量前需重启 `dsv41-pd-mmc-meta` 清空旧元数据。
 
 ---
 

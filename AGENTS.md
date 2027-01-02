@@ -2,7 +2,9 @@
 
 面向接手本仓库的人或 AI Agent。`README.md` 与 `docs/` 只记录当前支持场景的现状、实测与部署方式；本文档记录仓库内部机制、硬约束与关键避坑。
 
-- **当前主线基座（`main`）**：`vllm-ascend:v0.35.0rc1`（`vllm-ascend@4ec488863` / `vllm@4cc0dd4` / CANN `9.3.0.P253` / Python `3.12.13` / Model Runner V2）。
+- **当前主线基座（`main`）**：
+  - A2：`vllm-ascend:v0.35.0rc1`（`vllm-ascend@4ec488863` / `vllm@4cc0dd4` / CANN `9.3.0.P253` / Python `3.12.13` / Model Runner V2）。
+  - A3：`vllm-ascend:0.35.0rc2-a3-openeuler`（`vllm-ascend@1a362d602` / `vllm@4cc0dd4` / CANN `9.3.0.P036` / Model Runner V2）。
 - **唯一配置源**：[`base.conf`](base.conf)（A2 镜像与目录）与 [`series.conf`](series.conf)（A2 补丁序列）/ [`series.a3.conf`](series.a3.conf)（A3 补丁序列），共用 `patches/` 与 `kernels/a2_decode/`。
 
 ---
@@ -21,14 +23,16 @@
 
 | 路径 | 说明 |
 |---|---|
-| `base.conf` / `base.sh` | 基座配置与 PGO `libpython` 路径探测 |
+| `base.conf` | A2 基座镜像、目录与 PGO 配置（由 `launcher/core/base_config.py` 解析） |
 | `series.conf` / `series.a3.conf` | A2（910B3/910B4）与 A3（910C）补丁序列 |
 | `patches/` / `patches/MANIFEST.md` | 补丁文件与来源/状态账本 |
 | `kernels/a2_decode/` | AscendC Decode 内核源码（`dav-2201`，20-AIC / 40-AIV；仓内不存 `.so`） |
-| `start-server.sh` | A2 单机 TP8/EP8 入口 |
-| `start-pd.sh` / `pd/cluster.env.example` | A2 4 机 2P2D PD 分离入口 |
-| `start-pd-a3.sh` / `pd/cluster.a3.env.example` | A3 多拓扑 PD 分离入口（`dp2_tp8_ep16` / `2x_tp8_ep8` / `single_node_1p1d`） |
-| `scripts/prepare-a3-tree.sh` | A3 镜像源码提取与补丁树构建脚本 |
+| `launcher/` | 纯 Python 3.7+ 标准库统一启动器（`core/` 通用引擎、`profiles/` 模型适配与预设、`pd_cli.py` / `a3_pd.py` / `server.py` / `prepare.py` / `preflight.py` / `smoke.py`） |
+| `start-server.sh` | A2 单机 TP8/EP8 入口（薄包装 → `python3 -m launcher server`） |
+| `start-pd.sh` / `pd/cluster.env.example` | A2 通用 `nPmD` PD 分离入口（薄包装 → `python3 -m launcher pd`） |
+| `start-pd-a3.sh` / `pd/cluster.a3.env.example` | A3 多拓扑 PD 分离入口（`dp2_tp8_ep16` / `2x_tp8_ep8` / `single_node_1p1d`，薄包装 → `python3 -m launcher a3`） |
+| `scripts/prepare-a3-tree.sh` | A3 补丁树构建入口（薄包装 → `python3 -m launcher prepare a3`） |
+| `tests/ut/launcher/` | `launcher/` 纯离线回归单测（含 Python 3.7 AST 门禁） |
 | `bench/` | 同口径单机（`bench.py`）与 PD（`bench_pd.py`）压测脚本 |
 | `docs/` | 分场景实测与部署文档（`a2-tp8.md`、`a2-pd-2p2d.md`、`a3-pd-1p1d-ep16.md`、`a3-pd-1p2d-ep8.md`） |
 
@@ -53,7 +57,7 @@ git checkout -b replay ours && git rebase base_new
 - **KV 池升级**：切换镜像或权重前需清理旧 `<NAME>-mmc-meta` 容器，防止旧元数据静默串用。
 - **查真实源码提交**：`vllm_ascend/_version.py` 为构建期固化，查版本用 `git -C $SRC_DIR/vllm-ascend log --oneline -1`。
 
-### Ascend A3（910C + CANN `9.3.0.P253`）
+### Ascend A3（910C + CANN `9.3.0.P036` / `v0.35.0rc2`）
 - **D 节点必须禁用 MegaMoe**：`enable_fused_mc2=0`、`enable_shared_expert_dp=false`、`multistream_dsv4_dsa_overlap=false`（`enable_fused_mc2=2/3` 在 W4A8 下会触发非确定性乱码）。
 - **D 节点关闭 Engram 跨流重叠**：`multistream_engram_overlap=false`（避免 Layer 0 MoE 与 Engram AllGather 跨流死锁）。
 - **Static Kernel 路径与缓存**：`enable_static_kernel: true` 位于 `--additional-config.ascend_compilation_config`，须 `unset VLLM_DISABLE_COMPILE_CACHE`；`2x_tp8_ep8` 双实例必须隔离各自的 `static_kernel_work` 目录。
