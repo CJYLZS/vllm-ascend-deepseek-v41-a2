@@ -8,7 +8,7 @@
 
 - **测试口径**：[`bench/bench_pd.py`](../bench/bench_pd.py)（`FILLER` prompt、`/tokenize` 校准、`temperature=0`、`ignore_eos=True`、`reps=3` 取中位数；汇总 D 节点 `DP0 + DP1` 的 Prometheus `/metrics` 计算 `每步 ITL` 与 `A_spec`，按固定 `A = 3 / 4 / 5` 归一化单流与聚合吞吐）。
 - **核心配置**：`max_model_len=1048576`（1M）、`KV_DTYPE=int8_swa_bf16`、DSpark `MTP=5`；
-  - **P 节点（16 Die）**：`DP4×PCP4×TP1 + EP`、`--enforce-eager`、`P_GPU_UTIL=0.90`、`enable_fused_mc2=3`、`enable_shared_expert_dp=true`；
+  - **P 节点（16 Die）**：`DP4×PCP4×TP1 + EP`、`--enforce-eager`、`max_num_batched_tokens=16384`、`P_GPU_UTIL=0.90`、`enable_fused_mc2=3`、`enable_shared_expert_dp=true`；
   - **D 节点（16 Die）**：`DP2×TP8 + EP16`、`FULL_DECODE_ONLY`（`cudagraph_capture_sizes=[6,12,24,48,96,192]`）+ `enable_static_kernel=true`、`D_GPU_UTIL=0.95`（单 Die 可用 KV **`32.12 GiB`**）、`mhc_a3` V8 + `qb8` + `w8a8_nz` + `moe_w4a8_a3 (MAX_M=384)` + `0018` QLI V2 + `0024` 异步元数据 + `0026` SMLA Replay 去重 + `fast_greedy_argmax`。
 
 ### 1.1 Decode 稳态吞吐与时延（`1M` 上下文启动）
@@ -40,13 +40,16 @@
 | 聚合吞吐 (tok/s, `A=3/4/5`) | 126 / 168 / 210 | 438 / 585 / 731 | 761 / 1015 / 1269 | 1216 / 1621 / 2026 | **1832 / 2443 / 3053** |
 | TTFT 中位数 (s) | 0.583 | 0.779 | 0.950 | 1.029 | 1.357 |
 
-### 1.2 冷启动 Prefill 速度（`cached=0`，`max_tokens=1`）
+### 1.2 冷启动 Prefill 速度与高压显存（`cached=0`，`max_tokens=1`）
 
-| Prompt 长度 | 单流 `c=1` TTFT (s) | 单流 Prefill (tok/s) | 1P（`DP4×PCP4`）多并发聚合 (tok/s) |
-|---|---:|---:|---:|
-| ~7K（6,872 tok） | **0.459** | 14,982 | **58,199**（`c=16`） |
-| ~27K（27,268 tok） | **1.286** | 21,211 | **68,124**（`c=8`） |
-| ~109K（109,071 tok） | **4.585** | 23,787 | **67,629**（`c=4`） |
+| Prompt 长度 | 单流 `c=1` TTFT (s) | 单流 Prefill (tok/s) | `c=4` TTFT (s) | 1P（`DP4×PCP4`）`c=4` 聚合 (tok/s) |
+|---|---:|---:|---:|---:|
+| `8K`（8,164 tok） | **0.488** | 16,720 | **0.653** | **49,825** |
+| `32K`（32,739 tok） | **1.343** | 24,357 | **1.984** | **65,813** |
+| `64K`（65,471 tok） | **2.484** | 26,338 | **3.779** | **69,213** |
+| `128K`（130,927 tok） | **4.948** | 26,448 | **7.519** | **69,586** |
+| `256K`（261,848 tok） | **10.378** | 25,218 | **15.507** | **67,481** |
+| **`734K` 高压**（`733K × 4`） | — | — | **50.40**（4/4 PASS） | **58,193**（HBM 峰值 `61,709 MiB`，裕量 `3,827 MiB`） |
 
 ### 1.3 跨机 KV 传输、显存与精度验证
 

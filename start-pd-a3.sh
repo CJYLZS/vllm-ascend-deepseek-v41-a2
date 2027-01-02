@@ -304,8 +304,7 @@ for local_rank in \$(seq 0 $((P_DP_SIZE - 1))); do
     --seed 1024 \\
     --served-model-name "$SERVED_NAME" \\
     --max-model-len "$MAXLEN" \\
-    --max-num-batched-tokens "${P_MAX_NUM_BATCHED_TOKENS:-8192}" \\
-    --long-prefill-token-threshold "${P_LONG_PREFILL_THRESHOLD:-4096}" \\
+    --max-num-batched-tokens "${P_MAX_NUM_BATCHED_TOKENS:-16384}" \\
     --max-num-seqs "${P_MAX_NUM_SEQS:-16}" \\
     --speculative-config '{"num_speculative_tokens": 5, "method": "dspark"}' \\
     --trust-remote-code \\

@@ -10,7 +10,7 @@
 
 - **测试口径**：[`bench/bench_pd.py`](../bench/bench_pd.py)（`FILLER` prompt、`/tokenize` 校准、`temperature=0`、`ignore_eos=True`、`reps=3` 取中位数；汇总 2 个独立 D 实例 Prometheus `/metrics`）。
 - **核心配置**：`max_model_len=1048576`（1M）、`KV_DTYPE=int8_swa_bf16`、DSpark `MTP=5`；
-  - **P 节点（16 Die）**：`DP4×PCP4×TP1 + EP`、`--enforce-eager`、`P_GPU_UTIL=0.90`；
+  - **P 节点（16 Die）**：`DP4×PCP4×TP1 + EP`、`--enforce-eager`、`max_num_batched_tokens=16384`、`P_GPU_UTIL=0.90`；
   - **D 节点（2 × 8 Die）**：2 个独立 `TP8 + EP8 (DP=1)` 实例、`FULL_DECODE_ONLY`（`cudagraph_capture_sizes=[6,12,24,48,96,192]`）+ `enable_static_kernel=true`、`D_GPU_UTIL=0.95`、`0027` `AllGatherCommImpl` + `ep8_a3`（`hybrid_full20`, `MAX_T=48`）+ `0028` `hop8_a3` 8 路直写 IPC P2P AllReduce 与 MoE Shared Add 融合（`MAX_M=24`）+ `rope_scatter_a2` + `mhc_a3` V8 (`fuse_dq + fuse_gate`) + `qb8` + `w8a8_nz` + `0018` QLI V2 + `0024` 异步元数据 + `0026` SMLA Replay 去重 + `fast_greedy_argmax`。
 - **单 8-Die D 实例 KV 容量**：`Available KV cache memory: 14.57 GiB / Die`，`NPU KV cache size: 7,436,863 tokens`（单实例 `7.09×` 1M 上下文，双实例合计 `14.87M tokens` / `14.18×` 1M 上下文）。
 
